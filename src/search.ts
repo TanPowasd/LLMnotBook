@@ -1,0 +1,101 @@
+import type { Evidence, Hit } from './protocol.js'
+import { check } from './evidence.js'
+
+// Expansion terms are retrieval hints only. They never enter the source text.
+const groups = [
+  ['卡死','卡顿','假死','死锁','阻塞','锁等待','无响应','hang','hung','freeze','frozen','deadlock','blocked','lock wait','lock contention','not responding'],
+  ['偶发','随机出现','间歇','sporadic','intermittent','flaky','occasionally'],
+  ['超时','timeout','timed out','etimedout','deadline exceeded'],
+  ['崩溃','闪退','crash','segfault','segmentation fault','panic','fatal error'],
+  ['内存不足','内存溢出','oom','out of memory','heap limit'],
+  ['并发','竞态','concurrency','race condition','concurrent'],
+  ['权限','访问被拒','permission denied','eacces','forbidden','access denied'],
+  ['登录','登陆','认证','sign in','login','auth','authentication'],
+  ['重试','退避','retry','backoff'], ['缓存','cache','cached'],
+  ['限流','请求过多','rate limit','too many requests','429'],
+  ['回退','回滚','rollback','revert'], ['故障','报错','异常','exception','error'],
+]
+const stop = new Set(['怎么','什么','那个','我们','之前','后来','当初','时候','一下','为什么','如何','这个','最后','解决','记得','问题','原因','方案','当时','项目','以前','哪里','上次','的','了','吗','the','how','why','was','did','what','and','for','that'])
+const segmenter = new Intl.Segmenter('zh',{granularity:'word'})
+function contains(text:string,alias:string){
+  if (/\p{Script=Han}/u.test(alias)) return text.includes(alias)
+  let pos=text.indexOf(alias)
+  while(pos>=0){
+    if(!/[a-z0-9]/.test(text[pos-1]??'')&&!/[a-z0-9]/.test(text[pos+alias.length]??''))return true
+    pos=text.indexOf(alias,pos+1)
+  }
+  return false
+}
+function terms(text:string) {
+  const words = new Set<string>()
+  for (const [part] of text.matchAll(/[\p{Script=Han}]+|[a-z\d]+(?:[._:/-][a-z\d]+)*/gu)) {
+    if (/^\p{Script=Han}/u.test(part)) {
+      for (const {segment} of segmenter.segment(part)) {
+        if (segment.length > 1 && !stop.has(segment)) words.add(segment)
+      }
+      for (let i=1;i<part.length;i++) {
+        const pair = part.slice(i-1,i+1)
+        if (!stop.has(pair)) words.add(pair)
+      }
+    } else {
+      for (const word of [part,...part.split(/[._:/-]/)]) {
+        if (word.length > 1 && word.length <= 96 && !stop.has(word)) words.add(word)
+      }
+    }
+  }
+  return words
+}
+
+type Fragment = { row:Evidence; at:number; lower:string; length:number }
+export class SearchIndex {
+  private fragments:Fragment[] = []
+  private postings = new Map<string,number[]>()
+  constructor(rows:Evidence[]) { this.add(rows) }
+  add(rows:Evidence[]) {
+    for (const row of rows) {
+      for (let at=0;at<row.text.length;at+=720) {
+        const lower = row.text.slice(at,at+960).toLowerCase()
+        const keys = terms(lower)
+        const n = this.fragments.push({row,at,lower,length:keys.size})-1
+        for (const key of keys) {
+          const list = this.postings.get(key)
+          if (list) list.push(n)
+          else this.postings.set(key,[n])
+        }
+      }
+    }
+  }
+  search(raw:string,titles:Map<string,string>,source?:string,pinned:ReadonlySet<string>=new Set()):Hit[] {
+    const q = raw.trim().toLowerCase()
+    check(q.length > 0 && q.length <= 240,'请输入不超过 240 字的检索词。')
+    const keys = terms(q)
+    const scores = new Map<number,number>()
+    const add = (i:number,score:number) => scores.set(i,(scores.get(i) ?? 0)+score)
+    for (const term of keys) {
+      const posting = this.postings.get(term) ?? []
+      const idf = Math.log(1+(this.fragments.length+.5)/(posting.length+.5))
+      for (const i of posting) add(i,idf * 2.2 / (1.3+.9*this.fragments[i].length/80))
+    }
+    const aliases = groups.filter(group=>group.some(w=>contains(q,w))).flat()
+    const best = new Map<string,Hit & {score:number}>()
+    for (const [i,f] of this.fragments.entries()) {
+      if (source && source !== f.row.source) continue
+      const exact = f.lower.indexOf(q)
+      const expanded = aliases.filter(a=>contains(f.lower,a))
+      if (exact < 0 && !scores.has(i) && !expanded.length) continue
+      const literal = [...keys].filter(k=>f.lower.includes(k)).sort((a,b)=>b.length-a.length)
+      const matched = [...new Set([...(exact>=0?[q]:[]), ...literal,...expanded])].slice(0,8)
+      const score = ((scores.get(i) ?? 0)+(exact>=0?18:0)+Math.min(4,expanded.length)*2)*(pinned.has(f.row.id)?1.35:1)
+      const {row}=f
+      if (score <= (best.get(row.id)?.score ?? 0)) continue
+      const position = f.at+f.lower.indexOf(matched[0])
+      const start = Math.max(0,position-55)
+      const line = 1+(row.text.slice(0,position).match(/\n/g)?.length??0)
+      const {id,role,time,seq,incomplete} = row
+      best.set(id,{id,role,time,seq,incomplete,source:row.source,score,matched,line,
+        title:titles.get(row.source)!,excerpt:row.text.slice(start,start+300),offset:start})
+    }
+    return [...best.values()].sort((a,b)=>b.score-a.score||b.time-a.time||b.seq-a.seq)
+      .slice(0,40).map(({score,...hit})=>hit)
+  }
+}

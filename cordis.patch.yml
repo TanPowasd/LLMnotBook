@@ -1,0 +1,5 @@
+- insert:
+    - id: llmnotbook
+      name: dsh-llmnotbook
+      config:
+        dataRoot: !!js dshHomePath('llmnotbook')

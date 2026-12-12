@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+# Local evaluation material and private archives stay out of the public plugin.
+/benchmarks/
+/bench.ps1
+.dsh/
+*.jsonl
+*.bak
+*.log
+*.zip
+node_modules/
+lib/
+*.tgz
+.local/
+test-results/

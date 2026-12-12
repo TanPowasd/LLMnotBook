@@ -1,0 +1,26 @@
+{
+  "name": "dsh-llmnotbook",
+  "version": "0.1.0",
+  "description": "工作区独立的本地历史档案、检索与证据侧栏",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {".": "./lib/index.js", "./client": "./lib/client.js", "./package.json": "./package.json"},
+  "files": ["lib/index.js", "lib/client.js", "lib/LICENSE.lucide", "cordis.patch.yml", "README.md"],
+  "engines": {"node": ">=24.14.0", "dsh": ">=0.3.0-rc.1 <0.4.0"},
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "npm run check && node scripts/build.mjs",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:host": "npm run build && node scripts/host-smoke.mjs",
+    "prepack": "npm run build"
+  },
+  "dsh": {
+    "bundle": {"patch": "./cordis.patch.yml"},
+    "client": {"platform": "web", "inject": ["@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-sidebar-right", "@deepseek-ai/dsh-client-ui-commands"]}
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1", "@types/react": "19.2.7", "typescript": "5.9.3",
+    "esbuild": "0.27.3", "lucide-react": "0.563.0", "react": "19.2.4",
+    "playwright-core": "1.58.2", "react-dom": "19.2.4"
+  }
+}
