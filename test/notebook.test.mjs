@@ -43,7 +43,9 @@ test('filters inherited events, compaction, synthetic messages, private reasonin
     {seq:4,type:'assistant/message',data:{message:{content:[{type:'thinking',text:'hidden'},{type:'text',text:'public'}]}}},
     {seq:5,type:'tool/call',data:{name:'memory_search',callId:'call'}},
     {seq:6,type:'tool/result',data:{message:{toolCallId:'call',content:[{type:'text',text:'echo'}]}}},
-    {seq:7,type:'tool/result',data:{message:{toolCallId:'real',content:[{type:'text',text:'truncated'}]}}}]
+    {seq:7,type:'tool/result',data:{message:{toolCallId:'real',content:[{type:'text',text:'truncated'}]}}},
+    {seq:8,type:'tool/call',data:{name:'notebook_recall',callId:'nb'}},
+    {seq:9,type:'tool/result',data:{message:{toolCallId:'nb',content:[{type:'text',text:'do not reindex evidence'}]}}}]
   const rows=collect('project',{session:{id:'session'},inheritedEventCount:1,events})
   assert.deepEqual(rows.map(x=>x.text),['visible','public','truncated'])
   assert.equal(rows[2].incomplete,true)
@@ -191,11 +193,549 @@ test('cold sessions are read without activation; leases are released even on a r
   assert.equal(ctx.sessions.has('now'),false)
 })
 
-test('RPC rejects non-owner before consulting the host; no tool or prompt registration',async()=>{
+test('RPC rejects non-owner and registers one static read-only tool without prompt injection',async()=>{
   let handler,dispose
+  const tools=[]
   apply({commands:{register(cmd){assert.equal(cmd.name,'notebook');assert.equal(cmd.recordInput,false)}},
-    effect(init){dispose=init()},on(){},connection:{rpc:{handle(_,h){handler=h}}}}, {dataRoot:tmpdir()})
+    tools:{register(tool){tools.push(tool)}},effect(init){dispose=init()},on(){},connection:{rpc:{handle(_,h){handler=h}}}}, {dataRoot:tmpdir()})
+  assert.deepEqual(tools.map(t=>t.name),['notebook_recall'])
+  assert.deepEqual(Object.keys(tools[0].parameters.properties),['query'])
   const res=await handler('status',{sessionId:'now'},new AbortController().signal,{principal:{kind:'guest'}})
   assert.equal(res.ok,false);assert.match(res.error.message,/所有者/)
+  assert.equal((await handler('share',{},new AbortController().signal,{principal:{kind:'guest'}})).ok,false)
   await dispose()
+})
+
+async function agentFixture(t){
+  const f=await fixture(t)
+  const route={provider:'fixture',model:'local'}
+  const agents=new Map()
+  function agentFor(session){
+    const agent={id:session.id,session,model:{current:()=>route}}
+    session.requestHeader=()=>({config:route})
+    agents.set(session.id,agent)
+    return agent
+  }
+  const agent=agentFor(f.current)
+  f.ctx.agents=agents
+  f.ctx.llm={stream(){throw Error('Recall must never start a model request')}}
+  let tool,dispose
+  apply({...f.ctx,tools:{register(t){tool=t}},commands:{register(){}},effect(init){dispose=init()},on(){},connection:{rpc:{handle(){}}}}, {dataRoot:f.home})
+  t.after(dispose)
+  const share=(source,params={})=>f.ask('share',{enabled:true,selected:[source.id],versions:[source.version],route,confirm:'授权主代理',...params})
+  const recall=async(query,context={},extra={})=>JSON.parse(await tool.execute({query,...extra},{agent,signal:new AbortController().signal,toolStep:{},...context}))
+  return {...f,route,share,agent,agentFor,recall,dispose}
+}
+
+test('main agent reads only the reviewed project snapshot, by query or exact citation',async t=>{
+  const {ask,route,recall,share,agentFor,add,work,ctx}=await agentFixture(t)
+  const {view:{sources:[source]}}=await ask('addText',{title:'切换方案',text:'验收记录\n'.repeat(2000)+'灰度已通过。\n尚未切换。'})
+  await ask('addText',{title:'未授权资料',text:'灰度已完成切换。'})
+  const [excluded]=await ask('search',{query:'已完成切换'})
+  await ask('authorize',{enabled:true,route})
+  assert.equal((await recall('灰度')).status,'unavailable')
+  await assert.rejects(share(source,{confirm:''}),/确认/)
+  await assert.rejects(share(source,{versions:['stale']}),/变化/)
+  await share(source)
+  const agent=agentFor(add('another',work,[]))
+  const result=await recall('灰度',{agent})
+  assert.equal(result.evidence.length,1)
+  assert.doesNotMatch(JSON.stringify(result),/已完成切换/)
+  const ref=result.evidence[0].citation
+  assert.match(ref,/:L2001\]$/)
+  assert.match((await recall(ref)).evidence[0].text,/^灰度已通过。/)
+  assert.equal((await recall(reference(excluded))).status,'insufficient')
+  assert.equal((await recall('没有提到的天文学')).status,'insufficient')
+  assert.equal((await recall('灰度',{agent:agentFor(ctx.sessions.get('foreign'))})).status,'unavailable')
+  await ask('share',{enabled:false})
+  assert.equal((await recall(ref)).status,'unavailable')
+})
+
+test('tool refuses impersonation, child or nested execution, route drift, cancellation and disposal',async t=>{
+  const {ask,recall,share,agent,agentFor,add,work,ctx,dispose}=await agentFixture(t)
+  const {view:{sources:[source]}}=await ask('addText',{title:'资料',text:'只读数据。'})
+  await share(source)
+  const child=agentFor(add('child',work,[],{origin:'subagent',parentSession:'now'}))
+  for(const override of [{agent:child},{agent:{...agent}},{agent:undefined},{toolStep:undefined},{parent:{}},{host:{}}]){
+    assert.equal((await recall('数据',override)).status,'unavailable')
+  }
+  assert.equal((await recall('数据',{},{selected:[source.id]})).status,'unavailable')
+  await assert.rejects(recall('数据',{signal:AbortSignal.abort()}),/abort/i)
+  const current=agent.model.current
+  agent.model.current=()=>({provider:'other',model:'local'})
+  assert.equal((await recall('数据')).status,'unavailable')
+  agent.model.current=current
+  agent.session.requestHeader=()=>({config:{provider:'fixture',model:'different'}})
+  assert.equal((await recall('数据')).status,'unavailable')
+  agent.session.requestHeader=()=>({config:current()})
+  ctx.workingDirectory.host=()=>({})
+  assert.equal((await recall('数据')).status,'unavailable')
+  ctx.workingDirectory.host=()=>undefined
+  assert.equal((await recall('数据')).status,'evidence')
+  await dispose()
+  assert.equal((await recall('数据')).status,'unavailable')
+})
+
+test('later session entries require new consent, and isolation revokes even after restore',async t=>{
+  const {ask,share,recall,history,importAll,start}=await agentFixture(t)
+  const {sources:[source]}=await importAll()
+  await share(source)
+  history.get('old').events.push(user(3,'不应新增的绝密内容'))
+  const {sources:[updated]}=await importAll()
+  assert.equal((await recall('绝密内容')).status,'insufficient')
+  assert.equal((await recall('队列')).status,'evidence')
+  const recent=await recall('@recent')
+  assert.equal(recent.evidence[0].text,'最终决定使用队列 B。')
+  assert.doesNotMatch(JSON.stringify(recent),/绝密内容/)
+  await assert.rejects(share(source),/变化/)
+  await share(updated)
+  assert.equal((await recall('绝密内容')).status,'evidence')
+  await ask('hide',{source:source.id})
+  await ask('restore',{source:source.id})
+  assert.equal((await ask('status',{},start())).recall,null)
+  assert.equal((await recall('队列')).status,'unavailable')
+})
+
+test('a promoted note grant does not expose upstream text or reactivate after upstream isolation',async t=>{
+  const {ask,share,recall}=await agentFixture(t)
+  const {id}=await ask('addText',{title:'原文',text:'先压测再切换。'+'\n背景资料'.repeat(300)+'\n未公开的章节。'})
+  const reply=await ask('ask',{selected:[id],query:'压测'})
+  const {notes:[note]}=await ask('saveNote',{ticket:reply.ticket})
+  const view=await ask('promote',{source:note.id,confirm:`晋升 ${note.id}`})
+  await share(view.sources.find(s=>s.id===note.id))
+  const hit=await recall('压测')
+  assert.equal(hit.evidence[0].role,'note')
+  assert.doesNotMatch(JSON.stringify(hit),/未公开的章节/)
+  assert.equal((await recall('未公开的章节')).status,'insufficient')
+  await ask('hide',{source:id})
+  await ask('restore',{source:id})
+  assert.equal((await recall('@recent')).status,'unavailable')
+})
+
+function reader(ctx,generate){
+  const route={provider:'mock',model:'offline'}
+  const calls=[]
+  ctx.agents={get:()=>({model:{current:()=>route}})}
+  ctx.llm={async *stream(opts){
+    calls.push(opts)
+    const response=await generate(JSON.parse(opts.messages[0].content[0].text),opts)
+    const text=typeof response==='string'?response:JSON.stringify(response)
+    yield {type:'reasoning-delta',index:1,text:'never expose reasoning'}
+    yield {type:'text-delta',index:0,text}
+    yield {type:'block-end',index:0,block:{type:'text',text}}
+    yield {type:'finish',reason:{kind:'stop'}}
+  }}
+  return {calls,route}
+}
+
+test('decision recall ranks the right target by intent and finds a reason outside the hit',async t=>{
+  const {work,add,importAll,share,recall,ask}=await agentFixture(t)
+  add('versions',work,[user(0,'DSH 目标版本定为 alpha.1。'),user(1,'原因是需要新的热重载接口。'),
+    user(2,'DSH 目标版本改为 rc.1。'),user(3,'就这么定。'),user(4,'全局 CLI 实测版本仍为 alpha.1。')])
+  const source=(await importAll()).sources.find(s=>s.title.includes('DSH'))
+  await share(source)
+  assert.match((await recall('DSH 最初要求的目标版本？')).evidence[0].text,/alpha\.1/)
+  assert.match((await recall('DSH 现在的目标版本？')).evidence[0].text,/rc\.1/)
+  const why=await recall('为什么 DSH 目标版本改为 rc.1？')
+  assert.ok(why.evidence.some(e=>e.text.includes('热重载') && e.citation.includes('#1 ')))
+  assert.ok(why.evidence.some(e=>e.text.includes('就这么定')))
+  assert.match(why.notice,/快照/)
+  const hit=why.evidence.find(e=>e.text.includes('改为 rc.1'))
+  const timeline=await recall('@around '+hit.citation)
+  assert.deepEqual(timeline.evidence.map(e=>e.citation.match(/#(\d+)/)[1]),['0','1','2','3','4'])
+  await ask('share',{enabled:false})
+  assert.equal((await recall('@around '+hit.citation)).status,'unavailable')
+})
+
+test('a matching quotation alone cannot prove approval, execution or invented causality',async t=>{
+  const {ctx,ask}=await fixture(t)
+  const {id}=await ask('addText',{title:'验收记录',text:'压测通过后再决定是否上线。压测已通过。'})
+  let text='已经批准上线。'
+  const {route}=reader(ctx,()=>({claims:[{kind:'fact',text,refs:[{n:1,quote:'压测通过后再决定是否上线。'},{n:1,quote:'压测已通过。'}]}]}))
+  await ask('authorize',{enabled:true,route})
+  for(text of ['已经批准上线。','已经上线。','因为成本太高所以没有上线。']){
+    const result=await ask('ask',{selected:[id],query:'为什么决定上线？',route})
+    assert.equal(result.mode,'insufficient');assert.ok(!result.ticket)
+  }
+  text='压测已通过。'
+  const safe=await ask('ask',{selected:[id],query:'为什么决定上线？',route})
+  assert.equal(safe.mode,'model');assert.match(safe.reason,/原因|理由/)
+})
+
+test('quoted searches require literal text and a missing reason stays unknown',async t=>{
+  const {ask,share,recall}=await agentFixture(t)
+  const {view:{sources:[source]}}=await ask('addText',{title:'记录',text:'决定采用队列 B。'})
+  await share(source)
+  assert.equal((await recall('原话“决定采用队列 A”')).status,'insufficient')
+  assert.match((await recall('原话“决定采用队列 B”')).evidence[0].text,/队列 B/)
+  assert.match((await recall('为什么决定采用队列 B？')).notice,/未找到.*(原因|理由)/)
+})
+
+test('reviewed links are append-only, optional for grants, reversible and cannot cross selections',async t=>{
+  const {ask,dir,share,recall,start}=await agentFixture(t)
+  const first=await ask('addText',{title:'原决定',text:'存储引擎选用 AmberDB。'})
+  const next=await ask('addText',{title:'新决定',text:'存储引擎改为 CedarDB。'})
+  const selected=[next.id,first.id],versions=selected.map(id=>next.view.sources.find(s=>s.id===id).version)
+  const a=await ask('ask',{selected,query:'存储引擎'})
+  const req={ticket:a.ticket,confirm:'确认关联',relation:{kind:'replaces',from:0,to:1,effectiveOn:'2026-12-12'}}
+  await assert.rejects(ask('relate',{...req,confirm:''}),/核对/)
+  await assert.rejects(ask('relate',{...req,relation:{...req.relation,from:42}}),/引文/)
+  await assert.rejects(ask('relate',{...req,relation:{...req.relation,effectiveOn:'2026-02-30'}}),/日期/)
+  await assert.rejects(ask('relate',{...req,sessionId:'foreign'}),/过期/)
+  const {links:[link]}=await ask('relate',req)
+  assert.equal(link.from.source,next.id);assert.equal(link.to.source,first.id)
+  assert.equal(link.effectiveOn,'2026-12-12')
+  assert.deepEqual((await ask('status',{},start())).links,[link])
+  const old=(await ask('ask',{selected,query:'最初存储引擎？'}))
+  assert.match(old.claims[0].text,/AmberDB/)
+  assert.equal(old.trace.links.length,1)
+  const one=await ask('ask',{selected:[first.id],query:'AmberDB'})
+  assert.doesNotMatch(JSON.stringify(one),/CedarDB|新决定|replaces/)
+  const source=next.view.sources.find(s=>s.id===first.id)
+  await assert.rejects(share(source,{links:[link.id]}),/授权关系/)
+  await share(source)
+  assert.doesNotMatch(JSON.stringify(await recall('AmberDB')),/CedarDB|新决定|replaces/)
+  await share(source,{selected,versions})
+  assert.doesNotMatch(JSON.stringify(await recall('AmberDB')),/CedarDB|新决定|replaces/)
+  await share(source,{selected,versions,links:[link.id]})
+  const data=await recall('AmberDB')
+  assert.equal(data.links[0].id,link.id);assert.match(JSON.stringify(data),/CedarDB/)
+  await assert.rejects(ask('unrelate',{linkId:link.id}),/确认/)
+  await ask('unrelate',{linkId:link.id,confirm:`撤销 ${link.id}`})
+  assert.equal((await ask('status',{},start())).links.length,0)
+  assert.doesNotMatch(JSON.stringify(await recall('AmberDB')),/CedarDB|新决定|replaces/)
+  const files=(await readdir(dir)).filter(name=>name.startsWith('decision-'))
+  assert.equal(files.length,2)
+  for(const name of files)assert.doesNotMatch(await readFile(join(dir,name),'utf8'),/AmberDB|CedarDB/)
+})
+
+test('replacement graph rejects cycles and preserves both conflict endpoints in the selected evidence',async t=>{
+  const {ask}=await fixture(t)
+  const ids=[]
+  for(const name of ['第一版','第二版','第三版'])ids.push((await ask('addText',{title:name,text:`调度器要求使用${name}。`})).id)
+  async function relate(a,b,kind='replaces'){
+    const result=await ask('ask',{selected:ids,query:'调度器'})
+    const index=i=>result.claims.findIndex(c=>c.refs[0].source===ids[i])
+    return ask('relate',{ticket:result.ticket,confirm:'确认关联',relation:{kind,from:index(a),to:index(b)}})
+  }
+  await relate(1,0);await relate(2,1)
+  await assert.rejects(relate(0,2),/成环/)
+  await relate(0,2,'conflicts')
+  const a=await ask('ask',{selected:ids,query:'第一版'})
+  assert.match(a.trace.notice,/冲突/)
+  assert.ok(a.claims.some(c=>c.text.includes('第三版')))
+  await ask('hide',{source:ids[2]})
+  assert.equal((await ask('status')).links.length,1)
+  await assert.rejects(ask('ask',{selected:ids,query:'第一版'}),/失效/)
+})
+
+test('a replacement chain expands only through authorized intermediate evidence, regardless of insertion order',async t=>{
+  const {ask,share,recall}=await agentFixture(t)
+  const docs=[]
+  for(const title of ['Aurum','Beryl','Cobalt'])docs.push(await ask('addText',{title,text:`引擎选择 ${title}。`}))
+  for(const [newer,older] of [[2,1],[1,0]]){
+    const selected=[docs[newer].id,docs[older].id]
+    const {ticket}=await ask('ask',{selected,query:'引擎选择'})
+    await ask('relate',{ticket,confirm:'确认关联',relation:{kind:'replaces',from:0,to:1}})
+  }
+  const view=await ask('status')
+  const query='Aurum 最新要求？'
+  await share(view.sources[0],{selected:view.sources.map(s=>s.id),versions:view.sources.map(s=>s.version),links:view.links.map(l=>l.id)})
+  const chain=await recall(query)
+  assert.equal(chain.links.length,2)
+  assert.match(chain.evidence[0].text,/Cobalt/)
+  const reduced=view.sources.filter(s=>s.id!==docs[1].id)
+  await share(reduced[0],{selected:reduced.map(s=>s.id),versions:reduced.map(s=>s.version)})
+  const restricted=await recall(query)
+  assert.match(restricted.evidence[0].text,/Aurum/)
+  assert.doesNotMatch(JSON.stringify(restricted),/Beryl|Cobalt|replaces/)
+})
+
+test('as-of filters by event time, and a single identifier follow-up finds the distant reason',async t=>{
+  const {work,add,importAll,share,recall}=await agentFixture(t)
+  const records=['因为内存不足，详见工单 NODE-82。','中间记录','更多记录','阶段检查','登录队列决定改用串行处理，见 NODE-82。','登录队列决定恢复并发。']
+  add('queue',work,records.map((text,i)=>({...user(i,text),time:new Date(2026,11,1+i,9).getTime()})))
+  const source=(await importAll()).sources.find(s=>s.title.includes('NODE-82'))
+  await share(source)
+  const why=await recall('截至2026-12-05为什么登录队列改用串行处理？')
+  assert.match(JSON.stringify(why),/因为内存不足/)
+  assert.doesNotMatch(JSON.stringify(why),/恢复并发/)
+  assert.equal((await recall('截至2026-11-30登录队列')).status,'insufficient')
+})
+
+test('same-document decisions retain their line, and damaged relation logs fall back to original evidence',async t=>{
+  const {ask,dir,start,share,recall}=await agentFixture(t)
+  const {id,view:{sources:[source]}}=await ask('addText',{title:'修订记录',text:'背景材料\n目标版本 alpha.1\n目标版本 rc.1\n\n其他议题'})
+  const result=await ask('ask',{selected:[id],query:'目标版本'})
+  const req={ticket:result.ticket,confirm:'确认关联',relation:{kind:'replaces',from:0,to:0,fromLine:3,toLine:2}}
+  await assert.rejects(ask('relate',{...req,relation:{...req.relation,fromLine:9}}),/引文内/)
+  const {links:[link]}=await ask('relate',req)
+  assert.equal(link.from.line,3)
+  await share(source,{links:[link.id]})
+  const initial=await recall('最初目标版本')
+  assert.match(initial.evidence[0].citation,/:L2\]$/)
+  assert.match((await recall('最新目标版本')).evidence[0].citation,/:L3\]$/)
+  const around=await recall('@around '+initial.evidence[0].citation)
+  assert.match(around.evidence[0].text,/rc\.1/);assert.doesNotMatch(around.evidence[0].text,/其他议题/)
+  const journal=join(dir,(await readdir(dir)).find(n=>n.startsWith('decision-')))
+  await copyFile(journal,journal+'.saved');await appendFile(journal,'damaged')
+  const view=await ask('status',{},start())
+  assert.equal(view.linkFault,true);assert.equal(view.links.length,0)
+  const retry=await ask('ask',{selected:[id],query:'目标版本'})
+  assert.equal(retry.mode,'local');assert.equal(retry.trace.links.length,0)
+  await assert.rejects(ask('relate',{...req,ticket:retry.ticket}),/暂停写入/)
+  assert.equal((await recall(initial.evidence[0].citation)).status,'evidence')
+})
+
+test('model sees only selected confirmed relations and cannot state one side of a conflict as fact',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const {id:a}=await ask('addText',{title:'甲',text:'离线缓存已启用。'})
+  const {id:b}=await ask('addText',{title:'乙',text:'离线缓存已禁用。'})
+  const query='离线缓存',selected=[a,b]
+  const local=await ask('ask',{selected,query})
+  await ask('relate',{ticket:local.ticket,confirm:'确认关联',relation:{from:0,to:1,kind:'conflicts'}})
+  let both=false
+  const {route,calls}=reader(ctx,({sources})=>({claims:[{kind:both?'conflict':'fact',text:both?'记录不一致。':'离线缓存已启用。',
+    refs:sources.slice(0,both?2:1).map(({n,text})=>({n,quote:text}))}]}))
+  await ask('authorize',{enabled:true,route})
+  const rejected=await ask('ask',{route,selected,query})
+  assert.equal(rejected.mode,'insufficient');assert.ok(!rejected.ticket)
+  both=true
+  assert.equal((await ask('ask',{route,selected,query})).claims[0].kind,'conflict')
+  assert.deepEqual(JSON.parse(calls[1].messages[0].content[0].text).relations,[{kind:'conflicts',from:1,to:2}])
+  both=false
+  assert.equal((await ask('ask',{route,selected:[a],query})).mode,'model')
+  assert.doesNotMatch(calls[2].messages[0].content[0].text,/已禁用|conflicts|乙/)
+})
+
+test('initial decision is not lost behind forty newer ties, long single-line passages remain separate',async t=>{
+  const {work,add,importAll,share,recall,ask}=await agentFixture(t)
+  add('many',work,Array.from({length:52},(_,i)=>user(i,`目标版本定为 release-${100+i}。`)))
+  const source=(await importAll()).sources.find(s=>s.title.includes('release-'))
+  await share(source)
+  assert.match((await recall('最初目标版本')).evidence[0].text,/release-100/)
+  const {id}=await ask('addText',{title:'版本记录',text:'目标版本为甲。'+'背景'.repeat(3000)+'目标版本为乙。'})
+  const result=await ask('ask',{selected:[id],query:'目标版本'})
+  assert.equal(result.claims.length,2)
+})
+
+test('only the selected documents enter a single, authorized reader request',async t=>{
+  const {ask,ctx,importAll,start}=await fixture(t)
+  await importAll()
+  const {id}=await ask('addText',{title:'设计.md',text:'背景\r\n离线缓存已禁用。\nAPI_KEY=NotPublic1234'})
+  await ask('addText',{title:'不能外发',text:'已开启离线缓存。'})
+  const {calls,route}=reader(ctx,()=>({claims:[{kind:'fact',text:'缓存已禁用。',refs:[{n:1,quote:'离线缓存已禁用。'}]}]}))
+  const req={query:'离线缓存现在是什么状态？ token=PrivateQuery123',selected:[id],route}
+  await assert.rejects(ask('ask',req),/授权/)
+  await ask('authorize',{enabled:true,route})
+  await assert.rejects(ask('ask',{...req,selected:[]}),/来源/)
+  await assert.rejects(ask('ask',{...req,selected:[id,'f'.repeat(24)]}),/来源/)
+  await assert.rejects(ask('ask',{...req,sessionId:'foreign'}),/来源/)
+  assert.equal(calls.length,0)
+  const result=await ask('ask',req,start())
+  assert.equal(result.mode,'model')
+  assert.equal(result.claims[0].refs[0].line,2)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].messages.length,1)
+  assert.ok(!calls[0].tools&&!calls[0].sessionId)
+  assert.doesNotMatch(JSON.stringify(calls),/不能外发|已开启离线缓存|NotPublic|PrivateQuery|deadlock/)
+  assert.doesNotMatch(JSON.stringify(result),/reasoning/)
+  route.model='changed'
+  await assert.rejects(ask('ask',req),/授权/)
+  assert.equal(calls.length,1)
+})
+
+test('missing, invented, mismatched or partly ungrounded citations reject the entire answer',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const {id}=await ask('addText',{title:'记录',text:'数据库连接超时。'})
+  const base={kind:'fact',text:'数据库连接超时。',refs:[{n:1,quote:'数据库连接超时。'}]}
+  let claims=[]
+  const {route}=reader(ctx,()=>({claims}))
+  await ask('authorize',{route,enabled:true})
+  for(const refs of [[],[{n:1,quote:'没有发生超时'}],[{n:2,quote:'数据库连接超时。'}],[{n:1,quote:'。'}]]){
+    claims=[base,{...base,refs}]
+    const a=await ask('ask',{route,selected:[id],query:'超时了吗？'})
+    assert.equal(a.mode,'insufficient');assert.deepEqual(a.claims,[]);assert.ok(!a.ticket)
+  }
+})
+
+test('local excerpts are scoped; promotion, isolation and deletion preserve the origin chain',async t=>{
+  const {ask,dir,start,ctx}=await fixture(t)
+  const {id}=await ask('addText',{title:'协议',text:'测试环境采用 SQLite。'})
+  const another=await ask('addText',{title:'部署',text:'线上使用 Redis。'})
+  assert.equal((await ask('addText',{title:'协议',text:'测试环境采用 SQLite。'})).id,id)
+  const {calls}=reader(ctx,()=>{throw Error('must not call model')})
+  assert.equal((await ask('ask',{selected:[id],query:'Redis'})).mode,'insufficient')
+  const a=await ask('ask',{selected:[id],query:'SQLite'})
+  assert.equal(a.mode,'local');assert.equal(calls.length,0)
+  a.claims[0].text='forged'
+  const draft=await ask('saveNote',{ticket:a.ticket})
+  assert.equal(draft.sources.length,2)
+  const note=draft.notes[0]
+  assert.doesNotMatch(note.claims[0].text,/forged/)
+  await assert.rejects(ask('ask',{selected:[note.id],query:'SQLite'}),/未晋升/)
+  await assert.rejects(ask('promote',{source:note.id}),/审核/)
+  await ask('promote',{source:note.id,confirm:`晋升 ${note.id}`})
+  const b=await ask('ask',{selected:[note.id],query:'SQLite'})
+  const next=await ask('saveNote',{ticket:b.ticket})
+  assert.equal(next.notes.length,2)
+  const hidden=await ask('hide',{source:id})
+  assert.equal(hidden.notes.length,0);assert.equal(hidden.hidden[0].dependents,2)
+  assert.deepEqual(await ask('search',{query:'SQLite'}),[])
+  assert.equal((await ask('restore',{source:id})).notes.length,2)
+  await ask('hide',{source:id})
+  await ask('purge',{source:id,confirm:`清除 ${id}`})
+  const state=await ask('status',{},start())
+  assert.equal(state.notes.length,0);assert.equal(state.sources[0].id,another.id)
+  for(const f of await readdir(dir))assert.doesNotMatch(await readFile(join(dir,f),'utf8'),/SQLite/)
+})
+
+test('revocation interrupts the in-flight stream without blocking the writer lock',async t=>{
+  const {ctx,ask}=await fixture(t)
+  const {id}=await ask('addText',{title:'日志',text:'排队中。'})
+  const started=Promise.withResolvers()
+  const {route}=reader(ctx,async(_,options)=>{
+    started.resolve()
+    await new Promise(resolve=>options.signal.addEventListener('abort',resolve,{once:true}))
+    return {claims:[]}
+  })
+  await ask('authorize',{route,enabled:true})
+  const waiting=assert.rejects(ask('ask',{route,query:'排队',selected:[id]}),/abort/i)
+  await started.promise
+  await ask('authorize',{enabled:false})
+  await waiting
+})
+
+test('distant contradictory passages in one file remain separate, with exact line anchors',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const text='一月：离线模式已启用。\n'+'其他记录\n'.repeat(3500)+'二月：离线模式已停用。'
+  const {id}=await ask('addText',{title:'changes.md',text})
+  const request={query:'离线模式',selected:[id]}
+  const local=await ask('ask',request)
+  assert.equal(local.claims.length,2)
+  assert.match(JSON.stringify(local),/已启用/)
+  assert.match(JSON.stringify(local),/已停用/)
+  const {route}=reader(ctx,({sources})=>({claims:['离线模式已启用。','离线模式已停用。'].map(quote=>({
+    text:quote,kind:'fact',refs:[{n:sources.find(r=>r.text.includes(quote)).n,quote}]
+  }))}))
+  await ask('authorize',{route,enabled:true})
+  const result=await ask('ask',{...request,route})
+  assert.deepEqual(result.claims.map(c=>c.refs[0].line),[1,3502])
+})
+
+test('a promoted inference cannot become a fact by citing it again',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const {id}=await ask('addText',{title:'排查',text:'实验超时。后来选择方案 B。'})
+  const {route,calls}=reader(ctx,({sources})=>({claims:[sources[0].role==='note'
+    ? {kind:'fact',text:'因为超时才更换。',refs:[{n:1,quote:'可能因为超时才更换。'}]}
+    : {kind:'inference',text:'可能因为超时才更换。',refs:[{n:1,quote:'实验超时。'}]}]}))
+  await ask('authorize',{route,enabled:true})
+  const first=await ask('ask',{route,selected:[id],query:'为什么更换？'})
+  const {notes:[n]}=await ask('saveNote',{ticket:first.ticket})
+  await ask('promote',{source:n.id,confirm:`晋升 ${n.id}`})
+  const next=await ask('ask',{route,selected:[n.id],query:'原因？'})
+  assert.equal(next.claims[0].kind,'inference')
+  assert.doesNotMatch(JSON.stringify(calls[1]),/实验超时。后来选择/)
+})
+
+test('follow-ups reuse only the previous question and primary evidence within the same scope',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const {id}=await ask('addText',{title:'A',text:'登录组件已通过验收。'})
+  const other=await ask('addText',{title:'B',text:'其他项目记录'})
+  const {route,calls}=reader(ctx,()=>({claims:[{kind:'fact',text:'上次模型回答的转述',refs:[{n:1,quote:'登录组件已通过验收。'}]}]}))
+  await ask('authorize',{enabled:true,route})
+  const first=await ask('ask',{route,query:'验收情况？',selected:[id]})
+  const follow={query:'哪个组件？',route,followUp:first.ticket,selected:[id]}
+  await assert.rejects(ask('ask',{...follow,selected:[other.id]}),/追问/)
+  assert.equal((await ask('ask',follow)).previousQuestion,first.question)
+  assert.equal(calls.length,2)
+  const sent=calls[1].messages[0].content[0].text
+  assert.match(sent,/验收情况/)
+  assert.match(sent,/登录组件已通过验收/)
+  assert.doesNotMatch(sent,/其他项目记录|上次模型回答的转述/)
+  await assert.rejects(ask('ask',follow),/追问/)
+})
+
+test('follow-up reopens the cited occurrence of repeated text in a long source',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const gap='无关的背景记录。\n'.repeat(1700)
+  const quote='等待验收结果。'
+  const {id}=await ask('addText',{title:'排期',text:`旧版：${quote}\n${gap}交付批次 DeltaZX：${quote}\n${gap}`})
+  const {route}=reader(ctx,({sources,previousQuestion})=>{
+    const source=previousQuestion?sources[0]:sources.find(r=>r.text.includes('DeltaZX'))
+    return {claims:[{kind:'plan',text:'等待验收。',refs:[{n:source.n,quote}]}],partial:true}
+  })
+  await ask('authorize',{enabled:true,route})
+  const req={route,selected:[id]}
+  const first=await ask('ask',{...req,query:'DeltaZX'})
+  assert.equal(first.claims[0].refs[0].line,1702)
+  const next=await ask('ask',{...req,query:'还要等什么？',followUp:first.ticket})
+  assert.equal(next.claims[0].refs[0].line,1702)
+  const {notes:[note]}=await ask('saveNote',{ticket:next.ticket})
+  assert.equal(note.previousQuestion,'DeltaZX')
+  assert.equal(note.partial,true)
+})
+
+test('plans, trials, conflicts and assistant reports retain their qualifications after promotion',async t=>{
+  const {ask,ctx,work,add,importAll}=await fixture(t)
+  add('assistant',work,[{type:'assistant/message',time:55,seq:0,data:{message:{content:[{type:'text',text:'已全量切换。'}]}}}])
+  const session=(await importAll()).sources.find(s=>s.title==='已全量切换。')
+  const {id}=await ask('addText',{title:'记录',text:'下周切换。灰度已通过。尚未切换。'})
+  const {route}=reader(ctx,({sources})=>({claims:sources[0].role==='note'
+    ?sources.map(s=>({kind:'fact',text:'尝试改写为事实。',refs:[{n:s.n,quote:s.text}]}))
+    :[
+      {kind:'plan',text:'下周切换。',refs:[{n:1,quote:'下周切换。'}]},
+      {kind:'trial',text:'灰度已通过。',refs:[{n:1,quote:'灰度已通过。'}]},
+      {kind:'conflict',text:'切换状态不一致。',refs:[{n:1,quote:'尚未切换。'},{n:2,quote:'已全量切换。'}]},
+      {kind:'fact',text:'已全量切换。',refs:[{n:2,quote:'已全量切换。'}]},
+    ]}))
+  await ask('authorize',{route,enabled:true})
+  const first=await ask('ask',{route,selected:[id,session.id],query:'切换情况如何？'})
+  const kinds=['plan','trial','conflict','reported']
+  assert.deepEqual(first.claims.map(c=>c.kind),kinds)
+  const {notes:[note]}=await ask('saveNote',{ticket:first.ticket})
+  await ask('promote',{source:note.id,confirm:`晋升 ${note.id}`})
+  const next=await ask('ask',{route,selected:[note.id],query:'现在呢？'})
+  assert.deepEqual(next.claims.map(c=>c.kind),kinds)
+})
+
+test('malformed output and one-sided conflicts never issue a note ticket',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const {id}=await ask('addText',{title:'记录',text:'没有故障。'})
+  const ref={n:1,quote:'没有故障。'}
+  let response
+  const {route}=reader(ctx,()=>response)
+  await ask('authorize',{route,enabled:true})
+  const req={route,selected:[id],query:'有故障吗？'}
+  response={claims:[{kind:'fact',text:'没有故障。',refs:[ref]}]}
+  const prior=await ask('ask',req)
+  for(response of ['{"claims":[', ...[[ref],[ref,ref]].map(refs=>({claims:[{kind:'conflict',text:'记录矛盾。',refs}]}))]){
+    const result=await ask('ask',req)
+    assert.equal(result.mode,'insufficient')
+    assert.ok(!result.ticket)
+    await assert.rejects(ask('saveNote',{ticket:prior.ticket}),/过期/)
+  }
+})
+
+test('asking checks the selected provenance chain but not unrelated document bodies',async t=>{
+  const {ask,dir,start}=await fixture(t)
+  const source=await ask('addText',{title:'依据',text:'灰度验收通过。'})
+  const other=await ask('addText',{title:'无关',text:'不在问答范围内。'})
+  const result=await ask('ask',{selected:[source.id],query:'灰度'})
+  const {notes:[note]}=await ask('saveNote',{ticket:result.ticket})
+  await ask('promote',{source:note.id,confirm:`晋升 ${note.id}`})
+  const probe={selected:[note.id],query:'灰度'}
+  const fresh=start()
+  assert.equal((await ask('ask',probe,fresh)).mode,'local')
+  assert.equal((await ask('status',{},fresh)).sources.length,3)
+  async function damage(id){
+    const file=join(dir,(await readdir(dir)).find(f=>f.startsWith(id)&&f.endsWith('.jsonl')))
+    await copyFile(file,file+'.saved')
+    await appendFile(file,'tampered')
+  }
+  await damage(other.id)
+  assert.equal((await ask('ask',probe,fresh)).mode,'local')
+  await assert.rejects(ask('ask',{...probe,selected:[other.id]},fresh),/校验/)
+  await damage(source.id)
+  await assert.rejects(ask('ask',probe,fresh),/校验/)
 })

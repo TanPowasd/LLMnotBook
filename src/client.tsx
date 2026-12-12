@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import type { ComponentType, ReactNode } from 'react'
 import { ArchiveRestore, ArrowLeft, ArrowUpRight, BookOpen, Check, ChevronDown, ChevronUp, Copy, FileText, FolderOpen, Import, LoaderCircle, LockKeyhole, NotebookTabs, RefreshCw, Search, ShieldOff, Star, Trash2, X } from 'lucide-react'
 import { channel, plugin, citation, citationPattern } from './protocol.js'
-import type { Hit, Method, Passage, Payload, Preview, Reply, Role, Source, View } from './protocol.js'
+import type { Answer, Hit, Method, Passage, Payload, Preview, Reply, Role, Source, View } from './protocol.js'
+import { Study, Notes, Claims, sourceKind, DecisionLinks } from './study.js'
 import styles from './style.css'
 
 type Client = {
@@ -14,10 +15,10 @@ type Client = {
   slots:{inject(name:string,ready:()=>unknown):unknown;register(spec:object,render:ComponentType<{sessionId:string}>):unknown}
 }
 type Request = <K extends Method>(method:K,args:Payload,signal:AbortSignal)=>Promise<Reply[K]>
-const roleLabel:Record<Role,string>={user:'用户',assistant:'助手',call:'调用',result:'工具结果',delegate:'委派'}
+const roleLabel:Record<Role,string>={user:'用户',assistant:'助手',call:'调用',result:'工具结果',delegate:'委派',document:'文档',note:'已确认笔记'}
 const date = (time:number)=>new Date(time).toLocaleString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})
 const bytes = (n:number)=> n<1024?`${n} B`:n<1048576?`${(n/1024).toFixed(1)} KB`:`${(n/1048576).toFixed(1)} MB`
-function label(s:Source){return `${s.child?'子代理 · ':''}${date(s.time)} · ${s.count} 条 · ${bytes(s.bytes)}`}
+function label(s:Source){return `${sourceKind(s)} · ${date(s.time)} · ${s.count} 条 · ${bytes(s.bytes)}`}
 function highlight(text:string,terms:string[]){
   if(!terms.length)return text
   const keys=terms.map(t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))
@@ -37,7 +38,12 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
   const [view,setView]=useState<View>()
   const [preview,setPreview]=useState<Preview>()
   const [selected,setSelected]=useState<string[]>([])
-  const [page,setPage]=useState<'find'|'sources'|'hidden'>('find')
+  const [page,setPage]=useState<'study'|'find'|'sources'|'notes'|'hidden'>('study')
+  const [scope,setScope]=useState<string[]>([])
+  const [question,setQuestion]=useState('')
+  const [answer,setAnswer]=useState<Answer>()
+  const [model,setModel]=useState<Reply['model']>()
+  const choose=(ids:string[])=>{setScope(ids);setAnswer(undefined);setError('')}
   const [query,setQuery]=useState('')
   const [source,setSource]=useState('')
   const [hits,setHits]=useState<Hit[]>()
@@ -58,11 +64,21 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
     try {
       const reply=await request(method,{...params,sessionId},op.signal)
       if(!op.signal.aborted)done(reply)
-    } catch(err){if(!op.signal.aborted)setError(err instanceof Error?err.message:'请求失败，请重试。')}
+    } catch(err){
+      if(!op.signal.aborted){
+        if(method==='ask' && params.route || method==='authorize')setModel(undefined)
+        setError(err instanceof Error?err.message:'请求失败，请重试。')
+      }
+    }
     finally {if(!op.signal.aborted)setBusy(undefined)}
   }
-  function refresh(v:View){setView(v);setHits(undefined);setPurge('');setPreview(undefined);setPassage(undefined);if(!v.sources.some(s=>s.id===source))setSource('')}
-  const reload=()=>run('status',{},refresh)
+  function refresh(v:View){
+    setView(v);setHits(undefined);setPurge('');setPreview(undefined);setPassage(undefined)
+    if(!v.sources.some(s=>s.id===source))setSource('')
+    setScope(ids=>ids.filter(id=>v.sources.some(s=>s.id===id)))
+    setAnswer(undefined)
+  }
+  const reload=()=>run('status',{},v=>{refresh(v);void run('model',{},setModel)})
   useEffect(()=>{void reload();return ()=>active.current?.abort()},[sessionId])
   useEffect(()=>{if(passage)(focus.current?.querySelector('.ln-line')??focus.current)?.scrollIntoView({block:'center'})},[passage])
   const open=(source:string,anchor?:string,terms:string[]=[],line?:number)=>run('read',{source,anchor},data=>{setMatches(terms);setLine(line);setPassage(data);setCopied('')})
@@ -77,15 +93,16 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
   const chosen=all.filter(s=>selected.includes(s.id))
   const pinned=new Set(view?.pinned.map(r=>r.id))
   const favorites=view?.pinned.filter(r=>!source||source===r.source)??[]
-  const busyText=busy==='preview'?'读取项目历史…':busy==='import'?'正在归档…':busy==='search'?'检索原文…':'正在读取…'
+  const busyText=busy==='preview'?'读取项目历史…':busy==='import'?'正在归档…':busy==='search'?'检索原文…':busy==='ask'?'正在核对所选来源…':'正在读取…'
   return <div className="ln-book"><style>{styles}</style>
-    <header><div className="ln-row"><NotebookTabs className="ln-accent"/><strong>项目记忆</strong><span className="ln-fill"/>
+    <header><div className="ln-row"><NotebookTabs className="ln-accent"/><strong>项目笔记本</strong><span className="ln-fill"/>
       <Icon title="刷新档案" disabled={!!busy} action={reload}><RefreshCw/></Icon>
       <Icon title="预览导入" disabled={!!busy||!view} action={pick}><Import/></Icon></div>
       {view&&<div className="ln-meta" title={view.workspace}><FolderOpen/><span className="ln-clip">{project}</span><span>· {view.sources.length} 个来源 · {view.count} 条</span></div>}
     </header>
-    {view&&<nav>{(['find','sources','hidden'] as const).map((id,i)=><button key={id} aria-pressed={page===id&&!preview&&!passage} disabled={!!busy} onClick={()=>update(id)}>{['检索','来源','隔离区'][i]}{id==='hidden'&&!!view.hidden.length?` ${view.hidden.length}`:''}</button>)}</nav>}
+    {view&&<nav>{(['study','sources','notes','find','hidden'] as const).map((id,i)=><button key={id} aria-pressed={page===id&&!preview&&!passage} disabled={!!busy} onClick={()=>update(id)}>{['问答','来源','笔记','检索','隔离区'][i]}{id==='hidden'&&!!view.hidden.length?` ${view.hidden.length}`:''}</button>)}</nav>}
     {view?.fault&&<div className="ln-error">存在未归档的记录，请重新预览导入。</div>}
+    {view?.linkFault&&<div className="ln-error">决策日志校验失败，已停用关联。原文仍可查阅，请先备份并检查日志。</div>}
     {error&&<div className="ln-error" role="alert">{error}<Icon title="重试加载" action={reload}><RefreshCw/></Icon></div>}
     {busy&&<div className="ln-wait" role="status"><LoaderCircle/>{busyText}<span className="ln-fill"/><Icon title="取消" action={()=>{active.current?.abort();setBusy(undefined);if(busy==='import')void reload()}}><X/></Icon></div>}
     <div className="ln-scroll" key={preview?'preview':passage?'passage':page} aria-busy={!!busy} inert={!!busy}>
@@ -104,9 +121,13 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
           <Icon title={pinned.has(r.id)?'取消收藏':'收藏原文'} action={()=>run('pin',{source:r.source,anchor:r.id,enabled:!pinned.has(r.id)},setView)}><Star fill={pinned.has(r.id)?'currentColor':'none'}/></Icon>
           <Icon title="复制引用与原文" action={async()=>{try{await navigator.clipboard.writeText(`${citation(r,passage.focus===r.id?line:undefined)}\n${r.text}`);setCopied(r.id)}catch{setError('无法复制，请选择原文。')}}}>{copied===r.id?<Check/>:<Copy/>}</Icon></div>
         <pre>{original(r.text,matches,passage.focus===r.id?line:undefined)}</pre>{r.incomplete&&<small>记录可能不完整，或包含未保存的附件。</small>}
+        {r.role==='note'&&view&&<Claims view={view} open={open} claims={view.notes.find(n=>n.id===r.source)?.claims.slice(r.seq,r.seq+1)??[]}/>}
       </article>)}
       {passage.later&&<button className="ln-more" onClick={()=>open(passage.rows[0].source,passage.later)}><ChevronDown/>更晚的记录</button>}
     </>:view&&<>
+      {page==='study'&&<Study {...{view,run,open,pick,refresh,question,setQuestion,answer,setAnswer,model,setModel,choose}} selected={scope} notes={()=>update('notes')}/>}
+      {page==='notes'&&<Notes {...{view,run,open,refresh,choose}} study={()=>update('study')}/>}
+      {page==='sources'&&<DecisionLinks {...{view,run,open,refresh}} links={view.links}/>}
       {page==='find'&&<><form onSubmit={e=>{e.preventDefault();if(query.trim())void search()}}>
         <input type="search" ref={input} aria-label="搜索原文" placeholder="搜索原文或粘贴引用…" maxLength={240} value={query} onChange={e=>{const value=e.target.value;setQuery(citationPattern.exec(value)?.[0]??value);setHits(undefined)}}/>
         <button className="ln-icon" aria-label="搜索" title="搜索" disabled={!query.trim()}><Search/></button>
@@ -123,12 +144,12 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
       </>}
       {page==='hidden'&&<>{!view.hidden.length&&<div className="ln-empty">隔离区为空</div>}
         {view.hidden.map(s=><div key={s.id}><div className="ln-item"><span className="ln-fill"><b>{s.title}</b><small>{label(s)}</small></span><Icon title="恢复来源" action={()=>run('restore',{source:s.id},refresh)}><ArchiveRestore/></Icon><Icon title="永久清除" action={()=>setPurge(s.id)}><Trash2/></Icon></div>
-          {purge===s.id&&<div className="ln-error">永久清除该会话的插件档案和备份，并阻止再次导入。DSH 原会话不受影响。<div className="ln-row"><button onClick={()=>setPurge('')}>取消</button><button className="ln-danger" onClick={()=>run('purge',{source:s.id,confirm:`清除 ${s.id}`},refresh)}>确认永久清除</button></div></div>}</div>)}
+          {purge===s.id&&<div className="ln-error">永久清除此来源、关联的 {s.dependents??0} 条笔记和对应插件备份，并阻止再次导入。DSH 原会话不受影响。<div className="ln-row"><button onClick={()=>setPurge('')}>取消</button><button className="ln-danger" onClick={()=>run('purge',{source:s.id,confirm:`清除 ${s.id}`},refresh)}>确认永久清除</button></div></div>}</div>)}
       </>}
     </>}
     </div>
-    {preview?<footer><span>{chosen.length} 项 · {bytes(chosen.reduce((sum,s)=>sum+s.bytes,0))}</span><span className="ln-fill"/><button className="ln-main" disabled={!chosen.length||!!busy} onClick={()=>run('import',{ticket:preview.ticket,selected},v=>{refresh(v);setPage('sources')})}>确认导入</button></footer>:
-      view&&<footer><LockKeyhole/>仅本机<span className="ln-fill"/><label className="ln-row"><input type="checkbox" role="switch" checked={view.enabled} disabled={!!busy} onChange={e=>run('capture',{enabled:e.target.checked},refresh)}/>自动归档新记录</label></footer>}
+    {preview?<footer><span>{chosen.length} 项 · {bytes(chosen.reduce((sum,s)=>sum+s.bytes,0))}</span><span className="ln-fill"/><button className="ln-main" disabled={!chosen.length||!!busy} onClick={()=>run('import',{ticket:preview.ticket,selected},v=>{refresh(v);choose(selected.length<=12?selected:[]);setPage('study')})}>确认导入</button></footer>:
+      view&&<footer><LockKeyhole/>本地存储<span className="ln-fill"/><label className="ln-row"><input type="checkbox" role="switch" checked={view.enabled} disabled={!!busy} onChange={e=>run('capture',{enabled:e.target.checked},refresh)}/>自动归档新记录</label></footer>}
   </div>
 }
 
@@ -141,11 +162,11 @@ export function apply(ctx:Client){
     return r.value as Reply[K]
   }
   const open=(id:string)=>ctx.sidebarRight.openTabIn(id,kind)
-  ctx.effect(()=>ctx.sidebarRightTabs.register({id:plugin,kind,priority:'extension',title:()=> '项目记忆',
-    guide:[{id:kind,order:55,title:()=> '项目记忆',description:()=> '本地档案与原文检索',icon:NotebookTabs}]}),'llmnotbook: tab')
+  ctx.effect(()=>ctx.sidebarRightTabs.register({id:plugin,kind,priority:'extension',title:()=> '项目笔记本',
+    guide:[{id:kind,order:55,title:()=> '项目笔记本',description:()=> '来源问答与原文引用',icon:NotebookTabs}]}),'llmnotbook: tab')
   ctx.slots.inject('sidebar.right.pane.tab',()=>ctx.slots.register({name:'sidebar.right.pane.tab',key:plugin},
     ({sessionId})=><Panel key={sessionId} sessionId={sessionId} request={request}/>))
   ctx.slots.inject('conversation.session.header.actions',()=>ctx.slots.register({name:'conversation.session.header.actions',id:plugin,order:50},
-    ({sessionId})=><button title="项目记忆" aria-label="项目记忆" onClick={()=>open(sessionId)} style={{display:'inline-flex',alignItems:'center',padding:5,color:'inherit',border:0,background:'transparent',cursor:'pointer'}}><NotebookTabs size={17}/></button>))
+    ({sessionId})=><button title="项目笔记本" aria-label="项目笔记本" onClick={()=>open(sessionId)} style={{display:'inline-flex',alignItems:'center',padding:5,color:'inherit',border:0,background:'transparent',cursor:'pointer'}}><NotebookTabs size={17}/></button>))
   ctx.inject(['commandUi'],scope=>scope.on('command/executed',(id,cmd,result)=>{if(cmd==='notebook'&&result.kind==='success')open(id)}))
 }

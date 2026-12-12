@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute, normalize } from 'node:path'
 import { realpath } from 'node:fs/promises'
-import type { Evidence, Role } from './protocol.js'
+import type { Evidence, Reference, Role } from './protocol.js'
+import { recallName } from './protocol.js'
 
 // Narrow views of the events used from @deepseek-ai/dsh-session 0.3.0-rc.1.
 export type Header = {id:string; cwd?:string; createdAt:number; origin?:string; parentSession?:string}
@@ -54,7 +55,7 @@ export function extract(project:string, header:Header, event:Event, ignoredCalls
   if (event.surfaceOp != null && event.surfaceOp !== 'append') return null
   let text = '', incomplete = false, role: Role
   if (type === 'tool/call') {
-    if (data.name === 'memory_search' || data.name === 'memory_read') {
+    if (data.name === recallName || data.name === 'memory_search' || data.name === 'memory_read') {
       if (data.callId) ignoredCalls.add(data.callId)
       return null
     }
@@ -76,8 +77,25 @@ export function extract(project:string, header:Header, event:Event, ignoredCalls
   if (!text.trim()) return null
   text = redact(text)
   const source = sourceId(project,header.id)
+  return evidence(source,seq,time,role,text,incomplete)
+}
+
+export function evidence(source:string,seq:number,time:number,role:Role,text:string,incomplete=false):Evidence {
   const digest = hash(JSON.stringify([source,seq,time,role,text,incomplete]))
   return {source,seq,time,role,text,incomplete,digest,id:digest.slice(0,24)}
+}
+
+// Identical quotes may occur in different revisions of the same document.
+export function locate(row:Evidence,ref:Reference):number {
+  if(row.source!==ref.source || row.id!==ref.anchor || row.seq!==ref.seq || !ref.quote ||
+    !Number.isSafeInteger(ref.line) || ref.line<1)return -1
+  let start=0
+  for(let i=1;i<ref.line;i++){
+    start=row.text.indexOf('\n',start)+1
+    if(!start)return -1
+  }
+  const at=row.text.indexOf(ref.quote,start)
+  return at<0 || row.text.slice(start,at).includes('\n') ? -1 : at
 }
 
 export function collect(project:string, snapshot:Snapshot) {

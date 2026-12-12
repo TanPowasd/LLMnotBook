@@ -65,7 +65,7 @@ export class SearchIndex {
       }
     }
   }
-  search(raw:string,titles:Map<string,string>,source?:string,pinned:ReadonlySet<string>=new Set()):Hit[] {
+  search(raw:string,titles:Map<string,string>,source?:string,pinned:ReadonlySet<string>=new Set(),perPassage=false,oldest=false):Hit[] {
     const q = raw.trim().toLowerCase()
     check(q.length > 0 && q.length <= 240,'请输入不超过 240 字的检索词。')
     const keys = terms(q)
@@ -87,15 +87,16 @@ export class SearchIndex {
       const matched = [...new Set([...(exact>=0?[q]:[]), ...literal,...expanded])].slice(0,8)
       const score = ((scores.get(i) ?? 0)+(exact>=0?18:0)+Math.min(4,expanded.length)*2)*(pinned.has(f.row.id)?1.35:1)
       const {row}=f
-      if (score <= (best.get(row.id)?.score ?? 0)) continue
       const position = f.at+f.lower.indexOf(matched[0])
       const start = Math.max(0,position-55)
+      const resultKey=perPassage?`${row.id}:${start}`:row.id
+      if (score <= (best.get(resultKey)?.score ?? 0)) continue
       const line = 1+(row.text.slice(0,position).match(/\n/g)?.length??0)
       const {id,role,time,seq,incomplete} = row
-      best.set(id,{id,role,time,seq,incomplete,source:row.source,score,matched,line,
+      best.set(resultKey,{id,role,time,seq,incomplete,source:row.source,score,matched,line,
         title:titles.get(row.source)!,excerpt:row.text.slice(start,start+300),offset:start})
     }
-    return [...best.values()].sort((a,b)=>b.score-a.score||b.time-a.time||b.seq-a.seq)
+    return [...best.values()].sort((a,b)=>b.score-a.score||(oldest?-1:1)*(b.time-a.time||b.seq-a.seq))
       .slice(0,40).map(({score,...hit})=>hit)
   }
 }
