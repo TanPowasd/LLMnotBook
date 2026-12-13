@@ -2,6 +2,7 @@ import { check, redact } from './evidence.js'
 import { prepare } from './grounding.js'
 import { neighbors } from './decisions.js'
 import type { Scope, Segment } from './grounding.js'
+import type { RetrievalOptions } from './ranking.js'
 import { citation, citationPattern, recallName } from './protocol.js'
 import type { DecisionLink, Route, Trace } from './protocol.js'
 import type { Notebook, Session } from './core.js'
@@ -25,27 +26,17 @@ function atCitation(scope:Scope[],query:string):Segment[]{
   return [{row,title:source.title,offset,text:row.text.slice(offset,offset+1800)}]
 }
 
-// Give a fresh session a starting point without relying on invented search terms.
-function recent(scope:Scope[]):Segment[]{
-  const events=scope.flatMap(({rows,title})=>rows.slice(-3).map(row=>({row,title})))
-  return events.sort((a,b)=>b.row.time-a.row.time||b.row.seq-a.row.seq).slice(0,6).map(({row,title})=>{
-    const offset=Math.max(0,row.text.length-470)
-    return {row,title,offset,text:row.text.slice(offset)}
-  })
-}
-
-export function excerpts(scope:Scope[],raw:string,pinned:Set<string>,links:DecisionLink[]){
+export function excerpts(scope:Scope[],raw:string,pinned:Set<string>,links:DecisionLink[],options:RetrievalOptions={}){
   const query=redact(raw.trim())
   let segments:Segment[],trace:Trace|undefined
-  if(query==='@recent')segments=recent(scope)
-  else if(query.startsWith('@around ')){
+  if(query.startsWith('@around ')){
     const [hit]=atCitation(scope,query.slice(8).trim())
     segments=hit?neighbors(scope,hit,true):[]
   }else if(/^\[[a-f\d]{24}#/i.test(query))segments=atCitation(scope,query)
-  else ({segments,trace}=prepare(scope,query,pinned,links,Math.max(6,scope.length)))
-  const evidence=segments.filter(s=>s.text.trim()).map(({row,title,text,offset,hitLine})=>{
+  else ({segments,trace}=prepare(scope,query,pinned,links,Math.max(6,scope.length),false,undefined,options))
+  const evidence=segments.filter(s=>s.text.trim()).map(({row,title,text,offset,hitLine,slot})=>{
     const line=hitLine??(1+(row.text.slice(0,offset).match(/\n/g)?.length??0))
-    return {citation:citation(row,line),title,role:row.role,recordedAt:row.time,
+    return {citation:citation(row,line),title,role:row.role,slot,recordedAt:row.time,
       partial:row.incomplete||offset>0||text.length<row.text.length,text}
   })
   return JSON.stringify(evidence.length?{status:'evidence',evidence,...trace?.notice?trace:{}}:{status:'insufficient'})

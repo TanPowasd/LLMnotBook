@@ -292,7 +292,9 @@ export class Archive {
     return ids.map(id=>{
       const b=sources.get(id)
       check(b && !blocked.has(id) && (!b.note||s.promoted.has(id)),'来源已失效、未晋升或不在当前项目。请刷新。')
-      return {id,title:describeBatch(b).title,rows:b.rows.slice()}
+      return {id,title:describeBatch(b).title,rows:b.rows.slice(),
+        // Locally compare the origins of promoted claims. Never put their upstream text in a request.
+        origins:b.note?.claims.map(c=>c.refs.map(({anchor,line})=>({anchor,line})))}
     })
   }
   private async snapshot(batch:RecordBatch){
@@ -326,7 +328,7 @@ export class Archive {
     check(!s.hidden.has(id)&&!s.deleted.has(id),'这条笔记已隔离或清除。')
     if(!(await this.records(s)).sources.has(id)){
       const time=Date.now()
-      const title=answer.question.slice(0,100)
+      const title=answer.trace?.resume?`任务进度 · ${answer.claims[0].text.slice(0,50)}`:answer.question.slice(0,100)
       const note:Note={id,title,time,claims:answer.claims,promoted:false,previousQuestion:answer.previousQuestion,partial}
       const rows=note.claims.map((c,i)=>evidence(id,i,time,'note',
         `【${claimLabels[c.kind]}】${c.text}`))

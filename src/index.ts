@@ -4,6 +4,7 @@ import type { Services,Session } from './core.js'
 import type { Event } from './evidence.js'
 import {channel,plugin} from './protocol.js'
 import { recallTool } from './recall.js'
+import type { RetrievalOptions } from './ranking.js'
 
 type Handler=(method:string,body:unknown,signal:AbortSignal,peer:{principal:{kind:string}})=>Promise<unknown>
 interface Host extends Services {
@@ -17,9 +18,9 @@ interface Host extends Services {
 }
 export const name=plugin
 export const inject=['sessions','sessionQuery','workingDirectory','commands','connection','webServer','llm','agents','tools']
-export function apply(ctx:Host,config:{dataRoot:string}) {
+export function apply(ctx:Host,config:{dataRoot:string;retrieval?:RetrievalOptions}) {
   if(!config?.dataRoot||!isAbsolute(config.dataRoot))throw new Error('llmnotbook: absolute dataRoot required')
-  const notebook=new Notebook(ctx,config.dataRoot,()=>ctx.logger.warn('LLMnotBook：一条记录未能归档，请检查工作区状态。'))
+  const notebook=new Notebook(ctx,config.dataRoot,()=>ctx.logger.warn('LLMnotBook：一条记录未能归档，请检查工作区状态。'),config.retrieval)
   ctx.effect(()=>()=>notebook.dispose(),'llmnotbook: close archive')
   ctx.tools.register(recallTool(notebook))
   ctx.on('session/event',(session,event)=>notebook.observe(session,event))

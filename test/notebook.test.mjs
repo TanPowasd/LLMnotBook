@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { mkdtemp, mkdir, realpath, readdir, readFile, appendFile, copyFile, writeFile } from 'node:fs/promises'
 import { Notebook, collect, hash, redact } from '../lib/core.js'
 import { apply } from '../lib/index.js'
+import { transcript,cases } from './recall-cases.mjs'
 
 const user = (seq,text,kind='user')=>({type:'user/message',seq,time:100+seq,data:{source:{kind},content:[{type:'text',text}]}})
 const reference = h=>`[${h.source}#${h.seq} · ${h.id}]`
@@ -226,6 +227,112 @@ async function agentFixture(t){
   const recall=async(query,context={},extra={})=>JSON.parse(await tool.execute({query,...extra},{agent,signal:new AbortController().signal,toolStep:{},...context}))
   return {...f,route,share,agent,agentFor,recall,dispose}
 }
+
+for(const sample of cases)test(`retrieval regression: ${sample.name}`,async t=>{
+  const {add,work,importAll,share,recall,ask}=await agentFixture(t)
+  add('sample',work,transcript(sample.items))
+  const source=(await importAll()).sources.find(s=>s.title!== '登录队列')
+  await share(source)
+  const reply=await recall(sample.query)
+  const evidence=reply.evidence??[]
+  assert.equal(reply.status,sample.required.length?'evidence':'insufficient')
+  for(const phrase of sample.required)assert.ok(evidence.some(e=>e.text.includes(phrase)),`${phrase} absent in ${evidence.map(e=>e.text)}`)
+  assert.ok(evidence.length<=6)
+  for(const item of evidence){
+    const original=await recall(item.citation)
+    assert.ok(original.evidence[0].text.includes(item.text))
+  }
+  if(sample.name==='counterevidence')assert.ok(evidence.length<=3)
+  if(sample.name==='identifier')assert.equal(evidence.length,1)
+  if(sample.name==='resume'){
+    const slots=evidence.map(e=>e.slot)
+    for(const slot of ['goal','verified','blocker','next','reported'])assert.ok(slots.includes(slot))
+    assert.equal(evidence.find(e=>e.slot==='verified').role,'result')
+    const local=await ask('ask',{selected:[source.id],query:'接着上次做'})
+    assert.deepEqual(local.claims.map(c=>c.slot),slots)
+  }
+})
+
+test('multiple active tasks are not merged, sent to a reader or saved as a conclusion',async t=>{
+  const {work,add,importAll,ask,ctx,recall,share}=await agentFixture(t)
+  add('A',work,transcript([['user','请修复登录队列。'],['result','编译成功。']]))
+  add('B',work,transcript([['user','请优化数据导出。'],['result','回归测试失败。']]))
+  const items=(await importAll()).sources.filter(s=>s.title.startsWith('请'))
+  const selected=items.map(s=>s.id)
+  await share(items[0],{selected,versions:items.map(s=>s.version)})
+  const agent=await recall('@recent')
+  assert.equal(agent.ambiguous,true);assert.deepEqual(agent.evidence.map(e=>e.slot),['candidate','candidate'])
+  assert.doesNotMatch(JSON.stringify(agent),/编译成功|回归测试失败/)
+  const {calls,route}=reader(ctx,()=>{throw Error('ambiguous tasks must not be submitted')})
+  await ask('authorize',{enabled:true,route})
+  const a=await ask('ask',{query:'接着上次做',selected,route})
+  assert.equal(calls.length,0);assert.ok(!a.ticket);assert.equal(a.trace.ambiguous,true)
+  const single=await ask('ask',{query:'@recent',selected:[items.find(s=>s.title.includes('队列')).id]})
+  assert.deepEqual(single.claims.map(c=>c.slot),['goal','verified'])
+  assert.doesNotMatch(JSON.stringify(single),/数据导出/)
+})
+
+test('resume keeps user constraints and never treats truncated, mixed or superseded test output as proof',async t=>{
+  const {work,add,importAll,share,recall}=await agentFixture(t)
+  add('build',work,transcript([['user','请优化构建过程。'],['user','请不要修改依赖。'],['assistant','已经完成。'],
+    ['result','build succeeded'],['result','13 passed, 2 failed'],['result','14 passed, output truncated']]))
+  await share((await importAll()).sources.find(s=>s.title.startsWith('请优化')))
+  const r=await recall('接着上次做')
+  assert.deepEqual(r.evidence.map(e=>e.slot),['goal','constraint','blocker','reported'])
+  assert.match(r.evidence[2].text,/2 failed/)
+  assert.doesNotMatch(JSON.stringify(r),/14 passed/)
+})
+
+test('choosing a task anchor within one session cannot bleed into another task or bypass revocation',async t=>{
+  const {work,add,importAll,share,recall,ask}=await agentFixture(t)
+  add('mixed',work,transcript([['user','请修复导出功能。'],['result','导出测试通过。'],
+    ['user','请修复付款流程。'],['result','付款回归失败。']]))
+  const source=(await importAll()).sources.find(s=>s.title.includes('导出'))
+  await share(source)
+  const candidates=await recall('@recent')
+  assert.equal(candidates.ambiguous,true)
+  const query='@recent '+candidates.evidence.find(e=>e.text.includes('导出')).citation
+  const picked=await recall(query)
+  assert.deepEqual(picked.evidence.map(e=>e.slot),['goal','verified'])
+  assert.doesNotMatch(JSON.stringify(picked),/付款/)
+  assert.equal((await recall(query.replace(':L1]',':L2]'))).status,'insufficient')
+  await ask('share',{enabled:false})
+  assert.equal((await recall(query)).status,'unavailable')
+})
+
+test('a large source cannot crowd out a second perspective or use an unselected source for ranking',async t=>{
+  const {work,add,importAll,share,recall,ask}=await agentFixture(t)
+  add('noisy',work,transcript(Array.from({length:90},(_,i)=>['assistant',`同步服务已启用。记录 ${100+i}`])))
+  add('other',work,transcript([['user','同步服务尚未获批。']]))
+  const sources=(await importAll()).sources.filter(s=>s.title.includes('同步服务'))
+  await share(sources[0],{selected:sources.map(s=>s.id),versions:sources.map(s=>s.version)})
+  const a=await recall('同步服务')
+  assert.ok(a.evidence.some(h=>h.text.includes('尚未获批')))
+  assert.ok(a.evidence.some(h=>h.text.includes('已启用')))
+  await ask('addText',{title:'不可见',text:'同步服务失败。'.repeat(100)})
+  assert.deepEqual(await recall('同步服务'),a)
+})
+
+test('notes grounded in the same visible passage are not counted as separate corroboration',async t=>{
+  const {ask,ctx}=await fixture(t)
+  const {id}=await ask('addText',{title:'验收',text:'登录功能已通过并发验收。'})
+  let wording='登录功能通过测试。'
+  const {route}=reader(ctx,()=>({claims:[{kind:'fact',text:wording,refs:[{n:1,quote:'登录功能已通过并发验收。'}]}]}))
+  await ask('authorize',{route,enabled:true})
+  const selected=[id]
+  for(const query of ['登录验收情况？','登录完成了吗？']){
+    const result=await ask('ask',{route,query,selected:[id]})
+    const n=(await ask('saveNote',{ticket:result.ticket})).notes.find(n=>n.title===query)
+    await ask('promote',{source:n.id,confirm:`晋升 ${n.id}`})
+    selected.push(n.id);wording='登录验收通过。'
+  }
+  const local=await ask('ask',{query:'登录',selected})
+  assert.equal(local.claims.length,2)
+  assert.ok(local.claims.some(c=>c.refs[0].source===id))
+  const notesOnly=await ask('ask',{query:'登录',selected:selected.slice(1)})
+  assert.equal(notesOnly.claims.length,2)
+  assert.doesNotMatch(JSON.stringify(notesOnly),/并发验收/)
+})
 
 test('main agent reads only the reviewed project snapshot, by query or exact citation',async t=>{
   const {ask,route,recall,share,agentFor,add,work,ctx}=await agentFixture(t)

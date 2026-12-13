@@ -3,6 +3,7 @@ import { normalize, isAbsolute } from 'node:path'
 import { Archive, describe, fingerprint } from './archive.js'
 import { excerpts } from './recall.js'
 import type { Caller } from './recall.js'
+import type { RetrievalOptions } from './ranking.js'
 import { canonical, check, collect, extract, hash, redact, sourceId } from './evidence.js'
 import { answer, prepare } from './grounding.js'
 import type { Reader } from './grounding.js'
@@ -47,7 +48,7 @@ export class Notebook {
   private pending=new Set<Promise<unknown>>()
   private writes=new Set<Promise<void>>()
   private lifetime=new AbortController()
-  constructor(private ctx:Services,private home:string,private warn:()=>void){}
+  constructor(private ctx:Services,private home:string,private warn:()=>void,private retrieval:RetrievalOptions={}){}
 
   private archive(path:string){
     let db=this.projects.get(path)
@@ -155,7 +156,7 @@ export class Notebook {
       check(grant && authorized(),'未授权。')
       const scope=await db.shared(s,grant)
       guard();check(authorized(),'会话或授权已变化。')
-      return excerpts(scope,query,s.pinned,db.visibleLinks(s,scope,grant))
+      return excerpts(scope,query,s.pinned,db.visibleLinks(s,scope,grant),this.retrieval)
     })
   }
   private route(id:string):Route|null {
@@ -188,11 +189,11 @@ export class Notebook {
             && selected.every(id=>saved.answer.selected.includes(id)),'追问的来源或模型已变化，请重新提问。')
           previous=saved.answer
         }
-        return {...prepare(scope,question,s.pinned,db.visibleLinks(s,scope),route?18:12,!!route,previous),route,previousQuestion:previous?.question}
+        return {...prepare(scope,question,s.pinned,db.visibleLinks(s,scope),route?18:12,!!route,previous,this.retrieval),route,previousQuestion:previous?.question}
       })
       guard();active.throwIfAborted()
       if(route)check(sameRoute(route,this.route(p.sessionId)),'模型已变化，请重新授权。')
-      const result=await answer(question,selected,segments,active,route?{reader:this.ctx.llm!,route}:undefined,previousQuestion,trace)
+      const result=await answer(question,selected,segments,active,route&&!trace.ambiguous?{reader:this.ctx.llm!,route}:undefined,previousQuestion,trace)
       // Do not hold the archive lock across a model call. Recheck authorization and sources before publishing.
       return await db.run(active,async s=>{
         guard()
@@ -203,7 +204,7 @@ export class Notebook {
         guard();active.throwIfAborted()
         for(const [id,item] of this.answers)if(item.expires<=Date.now())this.answers.delete(id)
         this.answers.delete(p.sessionId)
-        if(!result.claims.length)return result
+        if(!result.claims.length||trace.ambiguous)return result
         const ticket=randomUUID()
         this.answers.set(p.sessionId,{ticket,project:db.project,answer:result,expires:Date.now()+1_800_000,route})
         return {...structuredClone(result),ticket}

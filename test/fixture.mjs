@@ -15,7 +15,7 @@ export function apply(ctx){
       const result=message && JSON.parse(message.content[0].text)
       if(result)turn.results.push(result)
       if(turn.steps===1 || (turn.steps===2 && result?.status==='evidence')){
-        const query=turn.steps===1?'灰度环境':result.evidence[0].citation
+        const query=turn.steps===1?(turn.resume?'@recent':'灰度环境'):result.evidence[0].citation
         const block={type:'tool-call',name:'notebook_recall',id:randomUUID(),arguments:JSON.stringify({query})}
         turn.callId=block.id
         yield {type:'block-start',index:0,blockType:'tool-call'}
@@ -49,23 +49,25 @@ export function apply(ctx){
     yield {type:'finish',reason:{kind:'stop'}}
   },{prepend:true})
   ctx.connection.rpc.handle('/fixture',async(method,{sessionId},signal,peer)=>{
-    if(!['seed','recall'].includes(method)||peer.principal.kind!=='owner')throw Error('Invalid fixture')
+    if(!['seed','recall','progress','second','resume'].includes(method)||peer.principal.kind!=='owner')throw Error('Invalid fixture')
     const session=ctx.sessions.get(sessionId)
     if(!session || session.header.cwd!==process.cwd())throw Error('Unexpected fixture cwd')
     const agent=ctx.agents.get(sessionId)
     agent.model.select({provider:'fixture',model:'local-test'})
-    if(method==='recall'){
-      const turn={steps:0,results:[]}
+    if(method==='recall'||method==='resume'){
+      const turn={steps:0,results:[],resume:method==='resume'}
       turns.set(sessionId,turn)
       try{
-        agent.followup({id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:'压测通过就能切换吗？'}]})
+        agent.followup({id:randomUUID(),role:'user',source:{kind:'user'},content:[{type:'text',text:turn.resume?'接着上次做':'压测通过就能切换吗？'}]})
         await agent.whenIdle()
         const events=await session.readEvents()
         const errors=events.filter(e=>e.type==='tool/result' && e.data.message.isError).map(e=>e.data.message.content[0].text)
         return {ok:true,value:{...turn,errors,events:events.map(e=>e.type)}}
       }finally{turns.delete(sessionId)}
     }
-    const messages=[
+    const messages=method==='second'?['请检查报表导出功能。','下一步核对导出的列名。']:method==='progress'?[
+      '请修复登录队列，先不要上线。','阻塞项是灰度资源未就绪。','下一步先核对压测记录，再讨论切换。',
+    ]:[
       '帮我看看，为什么两台机器同时登录会偶尔没反应？',
       '复现日志：intermittent deadlock while waiting for transaction lock\n位置：src/auth/session_queue.ts:84',
       '先缩短事务持锁时间，保留现有重试策略。压测通过后再决定要不要切换。',

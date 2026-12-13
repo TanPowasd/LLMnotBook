@@ -1,6 +1,6 @@
 {
   "name": "dsh-llmnotbook",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "基于指定来源的项目笔记本：主代理按需查证、独立问答、原文引用与笔记晋升",
   "type": "module",
   "main": "./lib/index.js",
@@ -12,6 +12,8 @@
     "build": "npm run check && node scripts/build.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:host": "npm run build && node scripts/host-smoke.mjs",
+    "test:recall": "npm run build && node scripts/recall-check.mjs",
+    "test:live": "node scripts/live-deepseek.mjs",
     "prepack": "npm run build"
   },
   "dsh": {

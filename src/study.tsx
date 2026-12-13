@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, BookMarked, Bot, Check, FilePlus2, Files, Import, Library, LockKeyhole, MessageSquare, Plus, Search, ShieldOff, Sparkles, SquarePen, X } from 'lucide-react'
-import { claimLabels, linkLabels } from './protocol.js'
+import { citation, claimLabels, linkLabels, slotLabels } from './protocol.js'
 import type { Answer, Claim, DecisionLink, LinkKind, Method, Payload, Point, Reference, Reply, Route, Source, View } from './protocol.js'
 
 type Run = <K extends Method>(method:K,params:Omit<Payload,'sessionId'>,done:(v:Reply[K])=>void)=>Promise<void>
@@ -56,7 +56,7 @@ function LinkEditor({answer,run,refresh,view}:Pick<Props,'run'|'refresh'|'view'>
     </div></details>
 }
 
-export function Claims({claims,open,view}:{claims:Claim[];open:Open;view:View}){
+export function Claims({claims,open,view,selectTask}:{claims:Claim[];open:Open;view:View;selectTask?:(r:Reference)=>void}){
   let number=0
   const cite=(r:Reference)=>{
     const n=++number
@@ -69,8 +69,10 @@ export function Claims({claims,open,view}:{claims:Claim[];open:Open;view:View}){
     </button>
   }
   return <div className="ln-claims">{claims.map((c,i)=><section key={i}>
-    {c.kind!=='excerpt'&&<p><b className={c.kind==='inference'||c.kind==='conflict'?'ln-maybe':'ln-accent'}>{claimLabels[c.kind]}</b>{c.text}</p>}
+    {c.slot&&<b className={c.slot==='blocker'||c.slot==='candidate'?'ln-maybe':'ln-accent'}>{slotLabels[c.slot]}</b>}
+    {c.kind!=='excerpt'&&!c.slot&&<p><b className={c.kind==='inference'||c.kind==='conflict'?'ln-maybe':'ln-accent'}>{claimLabels[c.kind]}</b>{c.text}</p>}
     {c.refs.map(cite)}
+    {c.slot==='candidate'&&selectTask&&<button className="ln-accent" onClick={()=>selectTask(c.refs[0])}>查看此任务</button>}
   </section>)}</div>
 }
 
@@ -146,6 +148,11 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
   const ready=!!question.trim() && chosen.length>0 && chosen.length===selected.length
   useEffect(()=>{if(answer)output.current?.scrollIntoView({block:'nearest'})},[answer])
   useEffect(()=>{if(!answer)setFollowing(false)},[answer])
+  function progress(ref?:Reference){
+    setFollowing(false);setAnswer(undefined)
+    const query=ref?'@recent '+citation({...ref,id:ref.anchor},ref.line):'@recent'
+    void run('ask',{query,selected},res=>{setExpanded(false);setAnswer(res)})
+  }
   function ask(useModel:boolean){
     if(!ready)return
     const route=useModel && model?.authorized ? model.route : null
@@ -183,6 +190,7 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
         <textarea ref={prompt} aria-label="向所选来源提问" placeholder={following?'继续追问…':'想从这些资料中确认什么？'} rows={3} maxLength={240} value={question}
           onChange={e=>{setQuestion(e.target.value);if(!following)setAnswer(undefined)}}/>
         <div className="ln-row"><small>{chosen.length?`限定 ${chosen.length} 份来源`:'尚未勾选来源'}</small><span className="ln-fill"/>
+          {!following&&<button onClick={()=>progress()} disabled={!chosen.length||chosen.length!==selected.length} title="从勾选的本地快照查看进度，不调用模型">查看进度</button>}
           {!following&&<button onClick={()=>ask(false)} disabled={!ready} className={model?.authorized?'':'ln-main'}><Search/>查原文</button>}
           {model?.authorized&&<button disabled={!ready} className="ln-main" onClick={()=>ask(true)}><Sparkles/>提问</button>}
         </div>
@@ -197,7 +205,7 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
         {model?.route&&<button className="ln-main" onClick={()=>run('authorize',{enabled:true,route:model.route!},m=>{setModel(m);setConfirm(false)})}><Check/>授权此模型</button>}</div>
       </div>}
       {answer&&<div ref={output} className="ln-answer" aria-live="polite">
-        <div className="ln-row"><strong>{answer.mode==='insufficient'?'未能确认':answer.mode==='local'?'相关原文':'依据所选来源'}</strong><span className="ln-fill"/>
+        <div className="ln-row"><strong>{answer.mode==='insufficient'?'未能确认':answer.trace?.resume?'任务进度':answer.mode==='local'?'相关原文':'依据所选来源'}</strong><span className="ln-fill"/>
           {answer.mode==='model'&&!following&&<button onClick={()=>{setFollowing(true);setQuestion('');prompt.current?.focus()}}><MessageSquare/>追问</button>}
           {answer.ticket&&<button onClick={()=>run('saveNote',{ticket:answer.ticket},v=>{refresh(v);notes()})}><BookMarked/>保存为笔记</button>}
         </div>
@@ -205,7 +213,7 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
         {answer.reason&&<small>{answer.reason}</small>}
         {answer.trace?.notice&&<small className="ln-trace">{answer.trace.notice}</small>}
         {answer.trace&&<DecisionLinks {...{view,open,run,refresh}} links={answer.trace.links}/>}
-        <Claims claims={answer.claims} open={open} view={view}/>
+        <Claims claims={answer.claims} open={open} view={view} selectTask={progress}/>
         {!view.linkFault&&<LinkEditor key={answer.ticket} {...{answer,view,run,refresh}}/>}
       </div>}
     </>}

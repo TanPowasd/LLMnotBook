@@ -1,4 +1,4 @@
-# LLMnotBook 0.4.0 · 项目笔记本
+# LLMnotBook 0.5.0 · 项目笔记本
 
 适用于 DeepSeek Harness Desktop 0.3.0-rc.1 的 Cordis 插件。采用 NotebookLM 式的来源问答：**选定来源 → 提问 → 核对原文 → 保存草稿 → 人工审核后晋升为新来源**。资料和笔记保存在项目独立档案里，不依赖主聊天的上下文窗口。无需 Google 账号，不连接 NotebookLM 服务。
 
@@ -11,6 +11,23 @@
 5. 点「保存为笔记」生成带引文的草稿。草稿不参与检索或问答。审核全部引文后，点「晋升为来源」并确认，整份笔记才可供后续选择。点击笔记的引用仍能追到原始材料。晋升不把计划、试验或推测自动改成事实。
 
 例如，验收文档只写着「灰度压测须通过」，不能据此认定已经上线。再选中记录了「压测通过后再决定是否切换」的会议记录，就能继续问「压测通过就能直接切换吗？」，并回到两份材料分别核对条件和决策。
+
+## 跨会话查看进度
+
+在「问答」中勾选会话，点击「查看进度」。按钮只查本地快照，会保留输入框中未发送的问题。也可以在「查原文」里输入 `接着上次做` 或 `@recent`。这些操作不自动启动任务。
+
+- 插件从用户任务开始处向后查找约束、工具报告通过的记录、阻塞线索、待确认的下一步和助手转述。每项都能点击回到原文。没有依据的项目留空。无法识别任务时，退回普通最近记录。
+- 任务识别采用中英文规则，按用户指令划分范围。默认把距离最新任务开始时间不超过 30 分钟的不同任务列为候选。点击「查看此任务」只展开该任务所在的记录区间。候选列表不提交给问答模型，也不能直接保存为笔记。
+- 工具通过标记来自当次工具输出的文字，截断、带失败信号的结果和助手转述不会用作通过标记。任务边界和状态识别可能有误，请核对原始记录。涉及当前代码、安装或部署时，还需检查本机现状。
+- 主代理沿用 `notebook_recall(query)`。`@recent` 可查看已授权的进度。多项任务并存时，确认任务后可用 `@recent ` 加该项的完整引用继续查询。新增的记录仍需手动更新授权范围。
+
+## 多路召回与输出预算
+
+普通问答和主代理按需检索只在所选来源或已授权快照中计算排名。插件按需将精确匹配、词法相关度、中英技术别名、稀疏概念向量相似度、时间和已授权的关联线索，通过加权 RRF 合并。MMR 结合词项重叠与来源覆盖降低复述的优先级，并为相反状态保留候选。概念向量使用内置的少量中英文技术概念，适合「没反应」与 `stalled` 这类表达，不具备通用语义理解能力。
+
+检索预算按片段数量控制。单一代码标识符通常最多取 3 条，普通问题取 5 条，决策与原因问题可扩大范围。多来源时可增加预算，主代理普通检索最多 12 条，本地问答最多 12 条，独立模型问答最多 18 条。逐字查找、指定引用回读、进度查询分别走专用路径。小型模型输入和有引用的追问保留整份短资料或上次原文优先的策略。侧栏「检索」仍用原有项目搜索，适合直接查阅具体记录。
+
+如需对照旧逻辑，在插件现有 `config` 中设置 `retrieval`。`hybrid: false` 关闭新排名流程，`resume: false` 切回普通近期记录。单独设置 `aliases`、`concepts`、`temporal`、`relations`、`diversity` 为 `false` 可分别关闭相应的排名信号或去重。日期过滤、已确认关系的证据展开和权限校验独立生效。
 
 ## 回查决策和理由
 
@@ -61,7 +78,7 @@
 
 ## 安装与回退
 
-从源码安装时，在项目根目录使用 Node.js 24.14 或更高的 24.x 版本运行 `npm ci` 和 `npm pack`，生成 `dsh-llmnotbook-0.4.0.tgz`。已有安装包可跳过这一步。
+从源码安装时，在项目根目录使用 Node.js 24.14 或更高的 24.x 版本运行 `npm ci` 和 `npm pack`，生成 `dsh-llmnotbook-0.5.0.tgz`。已有安装包可跳过这一步。
 
 Windows 本机请使用 Desktop 自带的 `dsh.cmd`，不要用 PATH 上的旧版全局 CLI。先完全退出 DSH，独立备份并核对 `$DSH_HOME/profiles/desktop` 的清单、补丁、锁文件和用户数据。安装及移除会变更该 Profile，如需恢复请优先用卸载命令，不要用旧备份覆盖新会话。
 
@@ -74,7 +91,7 @@ if (-not $desktop) {
 if (-not $desktop) { throw '请将 DSH_DESKTOP_DIR 设置为 DeepSeek Harness 安装目录。' }
 $cli = Join-Path $desktop 'resources\runtime\cli\bin\dsh.cmd'
 & $cli --version
-& $cli plugin --profile desktop add (Resolve-Path '.\dsh-llmnotbook-0.4.0.tgz').Path
+& $cli plugin --profile desktop add (Resolve-Path '.\dsh-llmnotbook-0.5.0.tgz').Path
 ```
 
 卸载插件：`& $cli plugin --profile desktop remove dsh-llmnotbook`。卸载不清空独立档案。安装后重启，若未出现入口，先检查包是否启用、会话是否属于本地工作区，以及 Profile 的版本兼容提示。不使用版本豁免。
@@ -95,11 +112,20 @@ $cli = Join-Path $desktop 'resources\runtime\cli\bin\dsh.cmd'
 ```powershell
 npm ci
 npm test
+npm run test:recall
 npm run test:host
 npm pack
-node scripts/host-smoke.mjs .\dsh-llmnotbook-0.4.0.tgz
+node scripts/host-smoke.mjs .\dsh-llmnotbook-0.5.0.tgz
 ```
 
 `test:host` 用本机 Desktop 内置 CLI 启动临时 `DSH_HOME` 下的 Web Profile，通过无头 Edge 操作真实侧栏。测试用合成会话、样例文档及确定性的模拟模型，覆盖真实主循环跨会话检索、按引用回读、撤销读取、拒答、追问、笔记晋升和关联清除，不验证真实模型质量。可用 `DSH_DESKTOP_DIR` 指定应用目录。测试夹具只加载到临时 Profile，不安装到日常环境。截图在 `test-results/`，临时会话与档案在系统临时目录。
 
-此版本不逐轮向主聊天注入资料，不做向量检索、跨项目全局记忆、文档版本替换或 PDF 解析。发布包不包含测试夹具、评测数据或个人档案。Lucide 图标的许可见 `lib/LICENSE.lucide`。
+`test:recall` 使用 `test/recall-cases.mjs` 中的合成材料，逐路关闭排名信号，统计目标短语覆盖、未匹配标注的片段数、返回 JSON 长度和本机耗时。每题一次工具调用，最多 6 条短摘录。同目录存在校验通过的旧版安装包时会一并对照。该检查不需要模型和网络，数据只用于检索回归，不能推断真实任务准确率。
+
+### 可选的 DeepSeek 实机对话
+
+`npm run test:live` 在 Windows 上加载当前版本的本地安装包，使用临时 DSH Web Profile 和两个独立会话。会话 A 记录随机批次号和原因，脚本仅导入并授权这一份合成资料。会话 B 询问批次号、原因和没有记录的日期。`npm run test:live -- --natural` 去掉提问中对笔记本和引用的提示。两种方式都只开放 `notebook_recall`，会产生真实的模型请求和可能的费用。普通 `npm test` 不会运行这项测试。
+
+联网测试使用本机 DSH Desktop 的提供方和凭据引用，以及全局 npm 安装的 DSH 自带的 YAML 解析器。`.local/deepseek-live.json` 仅填写与 Desktop 一致的 `provider`、`model`、`baseURL` 和 `credentialRef`，不填密钥。端点或凭据引用不一致时停止。脚本将可见对话、检索词、引用和检查结果保存到 `test-results/live-*/`。检查项验证调用链和指定短语，仍需人工判断回答是否越过证据范围。
+
+此版本不逐轮向主聊天注入资料，不下载向量模型，不做跨项目全局记忆、文档版本替换或 PDF 解析。发布包不包含测试夹具、评测数据、模型凭据或个人档案。Lucide 图标的许可见 `lib/LICENSE.lucide`。

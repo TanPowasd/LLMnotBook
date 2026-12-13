@@ -26,7 +26,7 @@ function contains(text:string,alias:string){
   }
   return false
 }
-function terms(text:string) {
+export function terms(text:string) {
   const words = new Set<string>()
   for (const [part] of text.matchAll(/[\p{Script=Han}]+|[a-z\d]+(?:[._:/-][a-z\d]+)*/gu)) {
     if (/^\p{Script=Han}/u.test(part)) {
@@ -47,6 +47,22 @@ function terms(text:string) {
 }
 
 type Fragment = { row:Evidence; at:number; lower:string; length:number }
+export type Match={row:Evidence;position:number;matched:string[];exact:boolean;lexical:number;aliases:number;concepts:number}
+
+// Sparse bilingual concept vectors. These features affect candidate discovery only.
+// Require an actual match for a concept on both sides, never match on time alone.
+const concepts=[
+  /没(?:有)?反应|不响应|转圈|卡住|卡死|死锁|无响应|\b(?:deadlock|stalled|unresponsive|lock contention|hung|frozen)\b/i,
+  /无法登入|登不进|进不去账号|登录失败|认证失败|\b(?:login failed|invalid credentials|sign.in failure|unauthorized)\b/i,
+  /响应太慢|延迟过高|等了很久|响应慢|\b(?:high latency|slow response|timed out|timeout)\b/i,
+  /内存不够|内存爆了|内存耗尽|\b(?:out of memory|oom|heap limit)\b/i,
+  /撤回发布|退回旧版|恢复旧版|还原版本|回滚|\b(?:rollback|rolled back|reverted)\b/i,
+  /反复尝试|重新尝试|重试|\b(?:retry|retrying|backoff|retried)\b/i,
+  /访问不了|没有权限|禁止访问|权限不足|\b(?:permission denied|forbidden|access denied|eacces)\b/i,
+  /灰度发布|小流量上线|小范围发布|\b(?:canary deployment|canary release|staged rollout)\b/i,
+  /重复提交|重复执行|幂等|\b(?:idempotent|idempotency|duplicate request)\b/i,
+  /断电后丢失|保存到磁盘|写入磁盘|持久化|\b(?:durability|persisted|persistence|flush to disk)\b/i,
+]
 export class SearchIndex {
   private fragments:Fragment[] = []
   private postings = new Map<string,number[]>()
@@ -65,7 +81,7 @@ export class SearchIndex {
       }
     }
   }
-  search(raw:string,titles:Map<string,string>,source?:string,pinned:ReadonlySet<string>=new Set(),perPassage=false,oldest=false):Hit[] {
+  *matches(raw:string,source?:string,semantic=false):Generator<Match> {
     const q = raw.trim().toLowerCase()
     check(q.length > 0 && q.length <= 240,'请输入不超过 240 字的检索词。')
     const keys = terms(q)
@@ -77,17 +93,24 @@ export class SearchIndex {
       for (const i of posting) add(i,idf * 2.2 / (1.3+.9*this.fragments[i].length/80))
     }
     const aliases = groups.filter(group=>group.some(w=>contains(q,w))).flat()
-    const best = new Map<string,Hit & {score:number}>()
+    const active=semantic?concepts.filter(pattern=>pattern.test(q)):[]
     for (const [i,f] of this.fragments.entries()) {
       if (source && source !== f.row.source) continue
       const exact = f.lower.indexOf(q)
       const expanded = aliases.filter(a=>contains(f.lower,a))
-      if (exact < 0 && !scores.has(i) && !expanded.length) continue
+      const shared=active.flatMap(pattern=>pattern.exec(f.lower)?.[0]??[])
+      if (exact < 0 && !scores.has(i) && !expanded.length && !shared.length) continue
       const literal = [...keys].filter(k=>f.lower.includes(k)).sort((a,b)=>b.length-a.length)
-      const matched = [...new Set([...(exact>=0?[q]:[]), ...literal,...expanded])].slice(0,8)
-      const score = ((scores.get(i) ?? 0)+(exact>=0?18:0)+Math.min(4,expanded.length)*2)*(pinned.has(f.row.id)?1.35:1)
-      const {row}=f
-      const position = f.at+f.lower.indexOf(matched[0])
+      const matched = [...new Set([...(exact>=0?[q]:[]), ...literal,...expanded,...shared])].slice(0,8)
+      const cosine=shared.length?shared.length/Math.sqrt(active.length*concepts.filter(pattern=>pattern.test(f.lower)).length):0
+      yield {row:f.row,position:f.at+f.lower.indexOf(matched[0]),matched,exact:exact>=0,
+        lexical:scores.get(i)??0,aliases:Math.min(4,expanded.length),concepts:cosine}
+    }
+  }
+  search(raw:string,titles:Map<string,string>,source?:string,pinned:ReadonlySet<string>=new Set(),perPassage=false,oldest=false):Hit[] {
+    const best = new Map<string,Hit & {score:number}>()
+    for(const {row,position,matched,exact,lexical,aliases} of this.matches(raw,source)){
+      const score=(lexical+(exact?18:0)+aliases*2)*(pinned.has(row.id)?1.35:1)
       const start = Math.max(0,position-55)
       const resultKey=perPassage?`${row.id}:${start}`:row.id
       if (score <= (best.get(resultKey)?.score ?? 0)) continue
