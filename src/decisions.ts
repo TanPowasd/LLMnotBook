@@ -95,6 +95,7 @@ export function withinDay(scope:Scope[],day?:string){
 function byIntent(query:string,segments:Segment[],links:DecisionLink[]){
   const first=early.test(query),last=latest.test(query)
   const target=/目标|要求|指定|打算|计划/.test(query)
+  const reorder=first||target||links.length>0||(last&&evolution.test(query))
   const category=(s:Segment)=>{
     if(!target)return 0
     if(s.row.role==='call'||s.row.role==='result'||/实测|实际安装|检测到/.test(s.text))return 2
@@ -110,7 +111,7 @@ function byIntent(query:string,segments:Segment[],links:DecisionLink[]){
   return segments.slice().sort((a,b)=>{
     const diff=category(a)-category(b)||rank(a)-rank(b)
     if(diff)return diff
-    if(!first&&!last)return 0
+    if(!reorder||(!first&&!last))return 0
     if(a.row.id===b.row.id)return (first?1:-1)*(a.offset-b.offset)
     if([a,b].some(s=>['document','note'].includes(s.row.role)))return 0
     return (first?1:-1)*(a.row.time-b.row.time||a.row.seq-b.row.seq)
@@ -158,10 +159,13 @@ export function expand(scope:Scope[],query:string,hits:Segment[],links:DecisionL
   }
   const focus=direct[0]
   if(focus)add(focus)
+  const plainNear:Segment[]=[]
   if(reason && focus){
     const near=neighbors(scope,focus)
-    for(const n of near)if(n!==focus && !focus.text.includes(n.text) && (causal.test(n.text)||choice.test(n.text)))add(n)
-    for(const n of near)if(n!==focus && !focus.text.includes(n.text))add(n)
+    for(const n of near)if(n!==focus && !focus.text.includes(n.text)){
+      if(causal.test(n.text)||choice.test(n.text))add(n)
+      else plainNear.push(n)
+    }
     // Identifiers such as issue numbers and paths can link the decision to an earlier explanation.
     const ids=new Set(focus.text.match(/\b(?:[a-z][a-z\d]+-\d+|[a-z][\w/-]*[._/][\w./-]+)\b/gi)??[])
     if(ids.size && !result.some(s=>causal.test(s.text))){
@@ -178,7 +182,9 @@ export function expand(scope:Scope[],query:string,hits:Segment[],links:DecisionL
       }
     }
   }
-  for(const d of direct)add(d)
+  for(const d of direct.slice(0,6))add(d)
+  for(const n of plainNear)add(n)
+  for(const d of direct.slice(6))add(d)
   const trace:Trace={links:related,notice:''}
   if(reason||history||related.length){
     const notes=['仅依据所选快照，记录时间不能证明当前状态。']

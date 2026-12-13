@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { mkdtemp, mkdir, realpath, readdir, readFile, appendFile, copyFile, writeFile } from 'node:fs/promises'
-import { Notebook, collect, hash, redact } from '../lib/core.js'
+import { Notebook, collect, hash, redact, prospect, indexFor, Archive, SearchIndex } from '../lib/core.js'
 import { apply } from '../lib/index.js'
 import { transcript,cases } from './recall-cases.mjs'
 
@@ -207,7 +207,7 @@ test('RPC rejects non-owner and registers one static read-only tool without prom
   await dispose()
 })
 
-async function agentFixture(t){
+async function agentFixture(t,retrieval={}){
   const f=await fixture(t)
   const route={provider:'fixture',model:'local'}
   const agents=new Map()
@@ -220,16 +220,20 @@ async function agentFixture(t){
   const agent=agentFor(f.current)
   f.ctx.agents=agents
   f.ctx.llm={stream(){throw Error('Recall must never start a model request')}}
-  let tool,dispose
-  apply({...f.ctx,tools:{register(t){tool=t}},commands:{register(){}},effect(init){dispose=init()},on(){},connection:{rpc:{handle(){}}}}, {dataRoot:f.home})
+  let tool,dispose,preStep
+  apply({...f.ctx,tools:{register(t){tool=t},get(){return tool}},commands:{register(){}},effect(init){dispose=init()},on(name,fn){if(name==='agent/pre-step')preStep=fn},connection:{rpc:{handle(){}}}}, {dataRoot:f.home,retrieval})
+  const step=(changes={})=>{
+    const messages=[{role:'user',source:{kind:'user'},content:[{type:'text',text:'回来了'}]}]
+    return preStep({agent,modelSelection:route,signal:new AbortController().signal,messages,...changes},async()=>({kind:'enter',messages}))
+  }
   t.after(dispose)
   const share=(source,params={})=>f.ask('share',{enabled:true,selected:[source.id],versions:[source.version],route,confirm:'授权主代理',...params})
   const recall=async(query,context={},extra={})=>JSON.parse(await tool.execute({query,...extra},{agent,signal:new AbortController().signal,toolStep:{},...context}))
-  return {...f,route,share,agent,agentFor,recall,dispose}
+  return {...f,route,share,agent,agentFor,recall,dispose,step}
 }
 
 for(const sample of cases)test(`retrieval regression: ${sample.name}`,async t=>{
-  const {add,work,importAll,share,recall,ask}=await agentFixture(t)
+  const {add,work,importAll,share,recall,ask}=await agentFixture(t,{maxExcerpts:6})
   add('sample',work,transcript(sample.items))
   const source=(await importAll()).sources.find(s=>s.title!== '登录队列')
   await share(source)
@@ -332,6 +336,106 @@ test('notes grounded in the same visible passage are not counted as separate cor
   const notesOnly=await ask('ask',{query:'登录',selected:selected.slice(1)})
   assert.equal(notesOnly.claims.length,2)
   assert.doesNotMatch(JSON.stringify(notesOnly),/并发验收/)
+})
+
+test('all selected sources are searchable regardless of count, including a long query and a late hit',async t=>{
+  const {work,add,share,importAll,ask,recall}=await agentFixture(t)
+  for(let i=0;i<62;i++)add(`source-${i}`,work,[user(0,i===61?'Project AsterGlow priority is terminal 905.':`Archive ${i}`)])
+  const {sources}=await importAll()
+  const selected=sources.map(s=>s.id)
+  assert.equal(selected.length,63)
+  const query='I have a long question about the details of an earlier implementation. '.repeat(6)+'What is the priority of AsterGlow?'
+  await share(sources[0],{selected,versions:sources.map(s=>s.version)})
+  assert.match((await recall(query)).evidence[0].text,/905/)
+  assert.match((await ask('ask',{query,selected})).claims[0].text,/905/)
+  assert.match((await ask('search',{query}))[0].excerpt,/905/)
+  const only=selected.filter(id=>id!==sources.find(s=>s.title.includes('AsterGlow')).id)
+  assert.equal((await ask('ask',{selected:only,query:'AsterGlow'})).mode,'insufficient')
+  await assert.rejects(ask('ask',{selected:[...only,only[0]],query}),/重复/)
+})
+
+test('tokenizer matches English inflections, irregulars and standalone Chinese content characters with surface highlights',()=>{
+  const rows=collect('project',{session:{id:'tok'},inheritedEventCount:0,events:transcript([
+    ['user','I recommended a great book about hobbies after I bought a new guitar.'],
+    ['user','我家猫昨天偷吃了药。'],
+  ])})
+  const idx=new SearchIndex(rows)
+  const titles=new Map([[rows[0].source,'笔记']])
+  const en=idx.search('What books did I recommend for my hobby when buying guitars?',titles)
+  assert.equal(en.length,1)
+  assert.ok(en[0].matched.some(w=>/recommended|book|hobbies|bought/i.test(w)),JSON.stringify(en[0].matched))
+  const zh=idx.search('那只猫有没有吃药？',titles)
+  assert.equal(zh.length,1)
+  assert.ok(zh[0].excerpt.includes('猫'))
+})
+
+test('verified snapshots reuse a search index, isolated subsets and append create different views',async t=>{
+  const {home,work,importAll,history}=await fixture(t)
+  const db=new Archive(home,work)
+  const {sources:[source]}=await importAll()
+  const view=()=>db.run(new AbortController().signal,async s=>db.reuse(await db.selected(s,[source.id])))
+  const first=await view(),index=indexFor(first)
+  assert.equal(indexFor(await view()),index)
+  history.get('old').events.push(user(3,'AsterGlow'))
+  await importAll()
+  const updated=indexFor(await view())
+  assert.notEqual(index,updated)
+  assert.equal([...index.matches('AsterGlow')].length,0)
+  assert.equal([...updated.matches('AsterGlow')].length,1)
+})
+
+test('prospective recall uses the original calendar, not import time or words in the new message',()=>{
+  const when=(day,hour=10,minute=0,month=11)=>new Date(2026,month,day,hour,minute).getTime()
+  const events=transcript([['assistant','三天后我给你写第二段。'],['user','明天下午三点半提醒我提交报告。'],
+    ['user','如果明天有空提醒我唱歌。'],['result','明天提醒我删除文件。'],['user','下周一提醒我缴费。'],
+    ['user','明天提醒我寄信。'],['user','取消寄信提醒。'],['user','2026-12-18 11:30 提醒我去开会。'],['user','提醒我两小时后检查部署。'],
+    ['user','先给你看照片，其实上周五就搬完了。'],['user','它今天又踩键盘了，给我打了一串乱码。'],
+    ['user','下个月3号要提交审计材料。'],['user','过两天我打算复查配置。']])
+  const rows=collect('project',{session:{id:'dates'},inheritedEventCount:0,events:events.map(e=>({...e,time:when(10)}))})
+  const scope=[{id:rows[0].source,title:'约定',rows}]
+  const read=(t)=>prospect(scope,t).segments.map(s=>s.text)
+  assert.deepEqual(read(when(10,11,59)),[])
+  assert.deepEqual(read(when(10,12)),['提醒我两小时后检查部署。'])
+  assert.deepEqual(read(when(11,15,29)),[])
+  assert.deepEqual(read(when(11,15,30)),['明天下午三点半提醒我提交报告。'])
+  assert.deepEqual(read(when(12)),['过两天我打算复查配置。'])
+  assert.deepEqual(read(when(13)),['三天后我给你写第二段。'])
+  assert.deepEqual(read(when(14)),['下周一提醒我缴费。'])
+  assert.deepEqual(read(when(18,11,29)),[])
+  assert.deepEqual(read(when(18,11,30)),['2026-12-18 11:30 提醒我去开会。'])
+  assert.deepEqual(read(new Date(2027,0,3,10,0).getTime()),['下个月3号要提交审计材料。'])
+})
+
+test('opt-in due hints contain no source text, are scoped, once per session, and can be resolved and restored',async t=>{
+  const {work,add,share,importAll,ask,recall,step,agentFor,route,start}=await agentFixture(t)
+  const yesterday=new Date();yesterday.setDate(yesterday.getDate()-1)
+  add('past',work,[{...user(0,'明天提醒我校对星图。'),time:+yesterday}])
+  add('other-due',work,[{...user(0,'明天提醒我发布私密文档。'),time:+yesterday}])
+  const source=(await importAll()).sources.find(s=>s.title.includes('星图'))
+  await share(source)
+  assert.equal((await step()).messages.length,1)
+  await share(source,{reminders:true})
+  assert.equal((await step({messages:[]})).messages.length,1)
+  assert.equal((await step({modelSelection:{...route,model:'other'}})).messages.length,1)
+  const child=agentFor(add('child',work,[],{origin:'subagent',parentSession:'now'}))
+  assert.equal((await step({agent:child})).messages.length,1)
+  const first=await step();assert.equal(first.messages.length,2)
+  assert.match(JSON.stringify(first),/@due/);assert.doesNotMatch(JSON.stringify(first),/星图|私密/)
+  assert.equal((await step()).messages.length,1)
+  const res=await recall('@due');assert.equal(res.evidence.length,1);assert.match(res.evidence[0].text,/星图/)
+  const selected=[source.id],query='@appointments'
+  const a=await ask('ask',{selected,query})
+  const dueId=a.claims[0].due.id
+  await assert.rejects(ask('settle',{ticket:a.ticket,dueId:'wrong',enabled:true}),/有效的约定/)
+  await ask('settle',{ticket:a.ticket,dueId,enabled:true})
+  assert.equal((await recall('@due')).status,'insufficient')
+  const b=await ask('ask',{selected,query},start())
+  assert.equal(b.claims[0].due.closed,true)
+  const review=await ask('ask',{selected,query})
+  await ask('settle',{ticket:review.ticket,dueId,enabled:false})
+  assert.equal((await recall('@due')).status,'evidence')
+  await ask('share',{enabled:false})
+  assert.equal((await step({agent:agentFor(add('fresh',work,[]))})).messages.length,1)
 })
 
 test('main agent reads only the reviewed project snapshot, by query or exact citation',async t=>{

@@ -39,15 +39,15 @@ function describeBatch(b:RecordBatch):Source {
   if(b.title)return {...info,title:b.title,kind:b.note?'note':'document'}
   return info
 }
-type Change = {op:'capture';enabled:boolean} | {op:'hide'|'restore'|'purge';id:string} | {op:'pin';id:string;enabled:boolean}
+type Change = {op:'capture';enabled:boolean} | {op:'hide'|'restore'|'purge';id:string} | {op:'pin'|'settle';id:string;enabled:boolean}
   | {op:'promote';id:string} | {op:'model';route:Route|null}
   | {op:'purgeGroup';id:string;ids:string[]}
-type State = {enabled:boolean; hidden:Set<string>; deleted:Set<string>; pinned:Set<string>; promoted:Set<string>;route:Route|null;recall:RecallGrant|null;revision:number;links:Map<string,DecisionLink>;linkFiles:string[];linkFault?:boolean}
+type State = {enabled:boolean; hidden:Set<string>; deleted:Set<string>; pinned:Set<string>; settled:Set<string>; promoted:Set<string>;route:Route|null;recall:RecallGrant|null;revision:number;links:Map<string,DecisionLink>;linkFiles:string[];linkFault?:boolean}
 const linkFile=/^decision-\d{10}\.[a-f0-9]{64}\.json$/
 const journal=/^\d{10}\.json$/
 const consent=/^recall-\d{10}\.json$/
 const chunk=/^[a-f0-9]{24}\.[a-f0-9]{64}\.jsonl$/
-function freshState():State{return {enabled:false,hidden:new Set(),deleted:new Set(),pinned:new Set(),promoted:new Set(),route:null,recall:null,revision:0,links:new Map(),linkFiles:[]}}
+function freshState():State{return {enabled:false,hidden:new Set(),deleted:new Set(),pinned:new Set(),settled:new Set(),promoted:new Set(),route:null,recall:null,revision:0,links:new Map(),linkFiles:[]}}
 
 const pointKey=(p:Point)=>`${p.anchor}:${p.line}`
 function assertLink(links:Iterable<DecisionLink>,edge:DecisionLink){
@@ -80,6 +80,15 @@ export class Archive {
   readonly project:string
   private dir:string
   private cache?:Records
+  private snapshots=new Map<string,Scope[]>()
+  reuse(scope:Scope[]){
+    const key=hash(JSON.stringify(scope.map(s=>[s.id,s.title,fingerprint(s.rows)])))
+    const view=this.snapshots.get(key)??scope
+    this.snapshots.delete(key)
+    this.snapshots.set(key,view)
+    if(this.snapshots.size>3)this.snapshots.delete(this.snapshots.keys().next().value!)
+    return view
+  }
   private tail:Promise<unknown>=Promise.resolve()
   fault=false
   constructor(readonly home:string,readonly workspace:string) {
@@ -92,6 +101,10 @@ export class Archive {
   async configured() {
     try {return (await readdir(this.dir)).some(n=>journal.test(n))}
     catch(e){if ((e as NodeJS.ErrnoException).code==='ENOENT')return false;throw e}
+  }
+  async hasGrant(){
+    try{return (await readdir(this.dir)).some(f=>consent.test(f))}
+    catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return false;throw e}
   }
   private async replayLinks(s:State){
     for(const [i,file] of s.linkFiles.entries()){
@@ -147,6 +160,7 @@ export class Archive {
           else {
             verifyId(c.id)
             if (c.op==='pin') {if(c.enabled)s.pinned.add(c.id);else s.pinned.delete(c.id)}
+            else if(c.op==='settle'){if(c.enabled)s.settled.add(c.id);else s.settled.delete(c.id)}
             else if (c.op==='hide') s.hidden.add(c.id)
             else if (c.op==='restore') s.hidden.delete(c.id)
             else if (c.op==='purge') s.deleted.add(c.id)
@@ -165,7 +179,7 @@ export class Archive {
   private async change(c:Change) {
     const n=(await readdir(this.dir)).filter(f=>/^\d{10}\.json$/.test(f)).length
     await create(this.dir,`${String(n+1).padStart(10,'0')}.json`,JSON.stringify({...c,time:Date.now()})+'\n')
-    if(c.op!=='model'&&c.op!=='pin'&&c.op!=='capture') this.cache=undefined
+    if(c.op!=='model'&&c.op!=='pin'&&c.op!=='capture'&&c.op!=='settle'){this.cache=undefined;this.snapshots.clear()}
   }
   private async records(s:State,selection?:string[]):Promise<Records> {
     const files=(await readdir(this.dir)).filter(n=>chunk.test(n)&&!s.deleted.has(n.slice(0,24))).sort()
@@ -221,6 +235,12 @@ export class Archive {
     await this.change({op:'model',route})
     s.route=route
   }
+  async settle(s:State,id:string,enabled:boolean){
+    verifyId(id)
+    if(s.settled.has(id)!==enabled)await this.change({op:'settle',id,enabled})
+    if(enabled)s.settled.add(id);else s.settled.delete(id)
+    return this.status(s)
+  }
   // Store pointers only. A relationship never grants permission to open another source.
   visibleLinks(s:State,scope:Scope[],grant?:RecallGrant){
     if(!s.links.size)return []
@@ -265,6 +285,7 @@ export class Archive {
     return this.appendLink(s,{op:'retract',id})
   }
   private async writeGrant(s:State,grant:RecallGrant|null){
+    this.snapshots.clear()
     const entry={project:this.project,time:Date.now(),grant}
     await create(this.dir,`recall-${String(s.revision+1).padStart(10,'0')}.json`,JSON.stringify(entry)+'\n')
     s.revision++;s.recall=grant
@@ -282,11 +303,11 @@ export class Archive {
       // A live session's display title may have changed since the snapshot.
       if(!['document','note'].includes(source.rows[0].role))source.title=describe(source.id,0,false,source.rows).title
     }
-    return scope
+    return this.reuse(scope)
   }
   // Keep the selected set closed: no implicit project-wide fallback, no draft notes.
   async selected(s:State,ids:string[]):Promise<Scope[]> {
-    check(Array.isArray(ids)&&ids.length>0&&ids.length<=12&&new Set(ids).size===ids.length,'请选择 1 至 12 份不同的来源。')
+    check(Array.isArray(ids)&&ids.length>0&&ids.every(id=>typeof id==='string')&&new Set(ids).size===ids.length,'请选择至少一份来源，不能重复。')
     ids.forEach(verifyId)
     const {sources,blocked}=await this.records(s,ids)
     return ids.map(id=>{
@@ -397,7 +418,7 @@ export class Archive {
     return view
   }
   async search(s:State,query:string,source?:string) {
-    check(query.trim().length>0 && query.length<=240,'请输入不超过 240 字的检索词。')
+    check(query.trim().length>0 && !query.includes('\0'),'请输入有效检索词。')
     if(source!==undefined)verifyId(source)
     const ref=citationPattern.exec(query.trim())
     if(ref){

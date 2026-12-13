@@ -129,7 +129,7 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
       {page==='notes'&&<Notes {...{view,run,open,refresh,choose}} study={()=>update('study')}/>}
       {page==='sources'&&<DecisionLinks {...{view,run,open,refresh}} links={view.links}/>}
       {page==='find'&&<><form onSubmit={e=>{e.preventDefault();if(query.trim())void search()}}>
-        <input type="search" ref={input} aria-label="搜索原文" placeholder="搜索原文或粘贴引用…" maxLength={240} value={query} onChange={e=>{const value=e.target.value;setQuery(citationPattern.exec(value)?.[0]??value);setHits(undefined)}}/>
+        <input type="search" ref={input} aria-label="搜索原文" placeholder="搜索原文或粘贴引用…" value={query} onChange={e=>{const value=e.target.value;setQuery(citationPattern.exec(value)?.[0]??value);setHits(undefined)}}/>
         <button className="ln-icon" aria-label="搜索" title="搜索" disabled={!query.trim()}><Search/></button>
       </form>
       {!!view.sources.length&&<select aria-label="检索范围" value={source} onChange={e=>{setSource(e.target.value);setHits(undefined)}}><option value="">全部项目来源</option>{view.sources.map(s=><option key={s.id} value={s.id}>{s.title}</option>)}</select>}
@@ -148,7 +148,7 @@ function Panel({sessionId,request}:{sessionId:string;request:Request}) {
       </>}
     </>}
     </div>
-    {preview?<footer><span>{chosen.length} 项 · {bytes(chosen.reduce((sum,s)=>sum+s.bytes,0))}</span><span className="ln-fill"/><button className="ln-main" disabled={!chosen.length||!!busy} onClick={()=>run('import',{ticket:preview.ticket,selected},v=>{refresh(v);choose(selected.length<=12?selected:[]);setPage('study')})}>确认导入</button></footer>:
+    {preview?<footer><span>{chosen.length} 项 · {bytes(chosen.reduce((sum,s)=>sum+s.bytes,0))}</span><span className="ln-fill"/><button className="ln-main" disabled={!chosen.length||!!busy} onClick={()=>run('import',{ticket:preview.ticket,selected},v=>{refresh(v);choose(selected);setPage('study')})}>确认导入</button></footer>:
       view&&<footer><LockKeyhole/>本地存储<span className="ln-fill"/><label className="ln-row"><input type="checkbox" role="switch" checked={view.enabled} disabled={!!busy} onChange={e=>run('capture',{enabled:e.target.checked},refresh)}/>自动归档新记录</label></footer>}
   </div>
 }

@@ -1,13 +1,14 @@
 import { check, locate, redact } from './evidence.js'
 import { claimLabels } from './protocol.js'
-import type { Answer, Claim, DecisionLink, Evidence, Reference, Route, TaskSlot, Trace } from './protocol.js'
+import type { Answer, Claim, DecisionLink, DueItem, Evidence, Reference, Route, TaskSlot, Trace } from './protocol.js'
+import { prospect } from './prospective.js'
 import { budget, independentNotes, ranked } from './ranking.js'
 import type { RetrievalOptions } from './ranking.js'
 import { isResume, recent } from './progress.js'
 import { asOfDay, causal, early, expand, literalQuery, unsafeAssertion, withinDay } from './decisions.js'
 import { SearchIndex } from './search.js'
 
-export type Segment = { row: Evidence; offset: number; text: string; title: string; hitLine?:number; slot?:TaskSlot }
+export type Segment = { row: Evidence; offset: number; text: string; title: string; hitLine?:number; slot?:TaskSlot;due?:DueItem }
 export type Scope = { id: string; title: string; rows: Evidence[]; origins?:{anchor:string;line:number}[][] }
 type Chunk = { type: 'text-delta'; index:number; text:string }
   | {type:'block-end'; index:number; block:{type:string;text?:string}}
@@ -15,7 +16,7 @@ type Chunk = { type: 'text-delta'; index:number; text:string }
   | {type:'usage'|'block-start'|'reasoning-delta'|'tool-call-delta'}
 export type Reader = {
   stream(options: Route & {system:string; messages:{role:'user'; content:{type:'text';text:string}[]}[];
-    signal:AbortSignal; maxTokens:number}): AsyncIterable<Chunk>
+    signal:AbortSignal; maxTokens?:number}): AsyncIterable<Chunk>
 }
 
 // Rank each chosen source independently. Even document frequencies must not depend on excluded material.
@@ -34,7 +35,7 @@ export function retrieve(scope:Scope[], question:string, pinned:Set<string>,forM
     if(literal){
       for(const row of rows){
         const offset=row.text.indexOf(literal)
-        if(offset>=0)add(row,offset,470,1+(row.text.slice(0,offset).match(/\n/g)?.length??0))
+        if(offset>=0)add(row,offset,Math.max(470,literal.length+140),1+(row.text.slice(0,offset).match(/\n/g)?.length??0))
         if(result.length===6)break
       }
       return result
@@ -85,7 +86,13 @@ export function retrieve(scope:Scope[], question:string, pinned:Set<string>,forM
   return output
 }
 
-export function prepare(scope:Scope[],query:string,pinned:Set<string>,links:DecisionLink[],limit:number,model=false,previous?:Answer,options:RetrievalOptions={}){
+export function prepare(scope:Scope[],query:string,pinned:Set<string>,links:DecisionLink[],limit:number,model=false,previous?:Answer,options:RetrievalOptions={},closed:ReadonlySet<string>=new Set()){
+  if(query==='@due'||query==='@appointments'||/^(?:今天|今日)(?:有)?(?:什么|哪些)?(?:约定|提醒|待办|到期事项)[？?]?$/.test(query)){
+    const all=query==='@appointments'
+    const result=prospect(scope,Date.now(),closed,all)
+    if(!all||model)result.segments=result.segments.slice(0,limit)
+    return result
+  }
   if(isResume(query))return recent(scope,options.resume!==false,query.startsWith('@recent ')?query.slice(8).trim():undefined)
   const day=asOfDay(query)
   const eligible=withinDay(scope,day)
@@ -161,23 +168,23 @@ function parse(raw:string,segments:Segment[],trace:Trace){
 }
 
 export async function answer(question:string,selected:string[],segments:Segment[],signal:AbortSignal,
-  model?:{reader:Reader;route:Route},previousQuestion?:string,trace:Trace={links:[],notice:''}):Promise<Answer>{
+  model?:{reader:Reader;route:Route},previousQuestion?:string,trace:Trace={links:[],notice:''},maxTokens?:number):Promise<Answer>{
   const insufficient=(reason:string):Answer=>({question,selected,mode:'insufficient',claims:[],reason})
-  if(!segments.length)return insufficient('所选资料中未找到相关原文。')
+  if(!segments.length)return insufficient(trace.appointments?'所选快照中没有符合条件的约定。':'所选资料中未找到相关原文。')
   if(!model){
     const claims:Claim[]=[]
-    for(const seg of segments.filter(s=>s.text.trim()).slice(0,12)){
+    for(const seg of segments.filter(s=>s.text.trim())){
       const quoted=seg.text.trim()
       const kind=qualification(seg.row)??'excerpt'
       const prefix=`【${claimLabels[kind]}】`
       const text=seg.row.role==='note'&&quoted.startsWith(prefix)?quoted.slice(prefix.length):quoted
-      claims.push({kind,text,refs:[reference(seg,quoted)],...seg.slot?{slot:seg.slot}:{}})
+      claims.push({kind,text,refs:[reference(seg,quoted)],...seg.slot?{slot:seg.slot}:{},...seg.due?{due:seg.due}:{}})
     }
     return claims.length?{question,selected,claims,mode:'local',trace,reason:'本地摘录，未生成结论。'}:insufficient('所选资料中未找到相关原文。')
   }
   const blocks=new Map<number,string>()
   let complete=false
-  const data=segments.map(({row,title,text,offset,slot},i)=>({n:i+1,title,role:row.role,slot,time:row.time,incomplete:row.incomplete||offset>0||text.length<row.text.length,text}))
+  const data=segments.map(({row,title,text,offset,slot,due},i)=>({n:i+1,title,role:row.role,slot,time:row.time,due,incomplete:row.incomplete||offset>0||text.length<row.text.length,text}))
   const number=(p:DecisionLink['from'])=>segments.findIndex(s=>s.row.id===p.anchor && s.hitLine===p.line)+1
   const relations=trace.links.map(l=>({kind:l.kind,from:number(l.from),to:number(l.to),effectiveOn:l.effectiveOn})).filter(l=>l.from&&l.to)
   // Keep the wire format explicit for gateways that give low priority to the system message.
@@ -190,7 +197,7 @@ export async function answer(question:string,selected:string[],segments:Segment[
   try{
     timeout.throwIfAborted()
     // Intentionally omit sessionId, conversation history, tools, and cached reasoning.
-    for await(const chunk of model.reader.stream({...model.route,system:instruction,signal:timeout,maxTokens:3000,
+    for await(const chunk of model.reader.stream({...model.route,system:instruction,signal:timeout,...maxTokens?{maxTokens}:{},
       messages:[{role:'user',content:[{type:'text',text:JSON.stringify({previousQuestion,question,sources:data,relations,outputContract})}]}]})){
       timeout.throwIfAborted()
       if(chunk.type==='text-delta')blocks.set(chunk.index,(blocks.get(chunk.index)??'')+chunk.text)

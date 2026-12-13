@@ -39,7 +39,7 @@ async function run([name,install,retrieval],sample){
   install({agents:{get:()=>agent},sessions:{get:()=>session},llm:{stream(){throw Error('offline only')}},
     workingDirectory:{get:()=>cwd,host:()=>undefined},sessionQuery:{listSessions:async()=>[{header}],readSession:async()=>({session:header,events,inheritedEventCount:0})},
     commands:{register(){}},effect(init){dispose=init()},on(){},tools:{register(t){tool=t}},connection:{rpc:{handle(_,h){rpc=h}}},
-  },{dataRoot:join(cwd,'memory'),retrieval})
+  },{dataRoot:join(cwd,'memory'),retrieval:{...retrieval,maxExcerpts:6}})
   const call=async(method,body={})=>{
     const r=await rpc(method,{sessionId:header.id,...body},signal,{principal:{kind:'owner'}})
     assert.ok(r.ok,r.error?.message);return r.value

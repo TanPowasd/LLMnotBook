@@ -1,6 +1,6 @@
 {
   "name": "dsh-llmnotbook",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "基于指定来源的项目笔记本：主代理按需查证、独立问答、原文引用与笔记晋升",
   "type": "module",
   "main": "./lib/index.js",

@@ -7,7 +7,8 @@ export function citation(row: Pick<Evidence,'source'|'seq'|'id'>, line?: number)
 }
 export type Role = 'user' | 'assistant' | 'call' | 'result' | 'delegate' | 'document' | 'note'
 export type Route = {provider:string; model:string}
-export type RecallGrant = {route:Route; sources:{id:string;count:number;end:number;version:string}[];links?:string[]}
+export type RecallGrant = {route:Route; sources:{id:string;count:number;end:number;version:string}[];links?:string[];reminders?:boolean}
+export type DueItem = {id:string;dueAt:number;timeKnown:boolean;closed?:boolean}
 export type Reference = {source:string; anchor:string; seq:number; line:number; quote:string}
 export type Point=Omit<Reference,'quote'>
 export const linkLabels={replaces:'替代',conflicts:'与之冲突',supports:'提供依据'} as const
@@ -15,9 +16,9 @@ export type LinkKind=keyof typeof linkLabels
 export type DecisionLink={id:string;kind:LinkKind;from:Point;to:Point;recordedAt:number;effectiveOn?:string}
 export const slotLabels={goal:'用户目标',constraint:'用户约束',verified:'工具报告通过',blocker:'阻塞线索',next:'待确认的下一步',reported:'助手转述',candidate:'候选任务',recent:'最近记录'} as const
 export type TaskSlot=keyof typeof slotLabels
-export type Trace={links:DecisionLink[];notice:string;resume?:boolean;ambiguous?:boolean}
+export type Trace={links:DecisionLink[];notice:string;resume?:boolean;ambiguous?:boolean;appointments?:boolean}
 export const claimLabels={fact:'结论',plan:'计划',trial:'试验',reported:'转述',conflict:'冲突',inference:'推测',excerpt:'摘录'} as const
-export type Claim = {kind:keyof typeof claimLabels; text:string; refs:Reference[];slot?:TaskSlot}
+export type Claim = {kind:keyof typeof claimLabels; text:string; refs:Reference[];slot?:TaskSlot;due?:DueItem}
 export type Answer = {
   trace?:Trace
   question:string; selected:string[]; claims:Claim[]; ticket?:string
@@ -82,6 +83,7 @@ export type Reply = {
   preview: Preview
   import: View
   capture: View
+  settle: View
   search: Hit[]
   read: Passage
   hide: View
@@ -100,6 +102,8 @@ export type Payload = {
   selected?: string[]
   versions?: string[]
   enabled?: boolean
+  reminders?:boolean
+  dueId?:string
   query?: string
   source?: string
   anchor?: string

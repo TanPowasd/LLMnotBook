@@ -11,11 +11,15 @@ export function apply(ctx){
       const schema=options.tools?.find(tool=>tool.name==='notebook_recall')
       if(!schema || (turn.schema && turn.schema!==JSON.stringify(schema)))throw Error('Missing or changed recall schema')
       turn.schema=JSON.stringify(schema)
+      if(turn.steps===1){
+        turn.hints=options.messages.filter(m=>m.source?.kind==='llmnotbook-reminder').map(m=>m.content[0].text)
+        turn.leaked=/校对星图|核对清单|打印日程表/.test(JSON.stringify(options.messages))
+      }
       const message=options.messages.findLast(m=>m.role==='tool' && m.toolCallId===turn.callId)
       const result=message && JSON.parse(message.content[0].text)
       if(result)turn.results.push(result)
       if(turn.steps===1 || (turn.steps===2 && result?.status==='evidence')){
-        const query=turn.steps===1?(turn.resume?'@recent':'灰度环境'):result.evidence[0].citation
+        const query=turn.steps===1?(turn.hints.length?'@due':turn.resume?'@recent':'灰度环境'):result.evidence[0].citation
         const block={type:'tool-call',name:'notebook_recall',id:randomUUID(),arguments:JSON.stringify({query})}
         turn.callId=block.id
         yield {type:'block-start',index:0,blockType:'tool-call'}
@@ -48,12 +52,12 @@ export function apply(ctx){
     yield {type:'block-end',index:0,block:{type:'text',text}}
     yield {type:'finish',reason:{kind:'stop'}}
   },{prepend:true})
-  ctx.connection.rpc.handle('/fixture',async(method,{sessionId},signal,peer)=>{
-    if(!['seed','recall','progress','second','resume'].includes(method)||peer.principal.kind!=='owner')throw Error('Invalid fixture')
+  ctx.connection.rpc.handle('/fixture',async(method,{sessionId,model},signal,peer)=>{
+    if(!['seed','recall','progress','second','resume','promise'].includes(method)||peer.principal.kind!=='owner')throw Error('Invalid fixture')
     const session=ctx.sessions.get(sessionId)
     if(!session || session.header.cwd!==process.cwd())throw Error('Unexpected fixture cwd')
     const agent=ctx.agents.get(sessionId)
-    agent.model.select({provider:'fixture',model:'local-test'})
+    agent.model.select({provider:'fixture',model:model??'local-test'})
     if(method==='recall'||method==='resume'){
       const turn={steps:0,results:[],resume:method==='resume'}
       turns.set(sessionId,turn)
@@ -65,7 +69,7 @@ export function apply(ctx){
         return {ok:true,value:{...turn,errors,events:events.map(e=>e.type)}}
       }finally{turns.delete(sessionId)}
     }
-    const messages=method==='second'?['请检查报表导出功能。','下一步核对导出的列名。']:method==='progress'?[
+    const messages=method==='promise'?['今天提醒我校对星图。','提醒我两小时后核对清单。','明天提醒我打印日程表。']:method==='second'?['请检查报表导出功能。','下一步核对导出的列名。']:method==='progress'?[
       '请修复登录队列，先不要上线。','阻塞项是灰度资源未就绪。','下一步先核对压测记录，再讨论切换。',
     ]:[
       '帮我看看，为什么两台机器同时登录会偶尔没反应？',

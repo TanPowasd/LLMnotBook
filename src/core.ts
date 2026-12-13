@@ -6,6 +6,7 @@ import type { Caller } from './recall.js'
 import type { RetrievalOptions } from './ranking.js'
 import { canonical, check, collect, extract, hash, redact, sourceId } from './evidence.js'
 import { answer, prepare } from './grounding.js'
+import { prospect } from './prospective.js'
 import type { Reader } from './grounding.js'
 import type { Header, Event, Snapshot } from './evidence.js'
 import type { Answer, Method, Payload, Route, Source } from './protocol.js'
@@ -13,6 +14,8 @@ import type { Answer, Method, Payload, Route, Source } from './protocol.js'
 export { Archive, canonical, collect, extract, hash, sourceId }
 export { redact, Notice } from './evidence.js'
 export { SearchIndex } from './search.js'
+export { ProspectiveIndex,prospect } from './prospective.js'
+export { indexFor } from './ranking.js'
 
 export type Session = {
   header:Header; id:string; inheritedEventCount:number; seq:number
@@ -48,6 +51,7 @@ export class Notebook {
   private pending=new Set<Promise<unknown>>()
   private writes=new Set<Promise<void>>()
   private lifetime=new AbortController()
+  private reminded=new WeakMap<Session,Set<string>>()
   constructor(private ctx:Services,private home:string,private warn:()=>void,private retrieval:RetrievalOptions={}){}
 
   private archive(path:string){
@@ -156,7 +160,30 @@ export class Notebook {
       check(grant && authorized(),'未授权。')
       const scope=await db.shared(s,grant)
       guard();check(authorized(),'会话或授权已变化。')
-      return excerpts(scope,query,s.pinned,db.visibleLinks(s,scope,grant),this.retrieval)
+      return excerpts(scope,query,s.pinned,db.visibleLinks(s,scope,grant),this.retrieval,s.settled)
+    })
+  }
+  reminder(agent:Caller,route:Route,cancel:AbortSignal){
+    const signal=AbortSignal.any([cancel,this.lifetime.signal])
+    return this.track(this.dueForAgent(agent,route,signal).catch(()=>false))
+  }
+  private async dueForAgent(agent:Caller,route:Route,signal:AbortSignal){
+    const {session,id}=agent
+    if(session.header.origin||session.header.parentSession||session.id!==id||this.ctx.sessions.get(id)!==session||this.ctx.agents?.get(id)!==agent)return false
+    const {db,guard}=await this.scope(id,signal)
+    if(!await db.hasGrant())return false
+    return db.run(signal,async s=>{
+      const grant=s.recall
+      if(!grant?.reminders||!sameRoute(grant.route,route))return false
+      const scope=await db.shared(s,grant)
+      guard()
+      if(this.ctx.agents?.get(id)!==agent||!sameRoute(this.route(id),route))return false
+      const seen=this.reminded.get(session)??new Set<string>()
+      const due=prospect(scope,Date.now(),s.settled).segments.filter(seg=>!seen.has(seg.due!.id))
+      if(!due.length)return false
+      for(const seg of due)seen.add(seg.due!.id)
+      this.reminded.set(session,seen)
+      return true
     })
   }
   private route(id:string):Route|null {
@@ -168,7 +195,7 @@ export class Notebook {
     for(const [id,record] of this.answers)if(record.project===db.project)this.answers.delete(id)
   }
   private async research(db:Archive,p:Payload,guard:()=>void,signal:AbortSignal){
-    check(typeof p.query==='string' && p.query.trim() && p.query.length<=240,'问题限 1 至 240 字。')
+    check(typeof p.query==='string' && p.query.trim() && !p.query.includes('\0'),'请输入有效问题。')
     check(Array.isArray(p.selected),'请先勾选来源。')
     const selected=p.selected.slice()
     const question=redact(p.query.trim())
@@ -177,7 +204,7 @@ export class Notebook {
     this.reading.set(op,db.project)
     try{
       const {segments,trace,route,previousQuestion}=await db.run(active,async s=>{
-        const scope=await db.selected(s,selected)
+        const scope=db.reuse(await db.selected(s,selected))
         guard()
         const route=p.route?this.route(p.sessionId):null
         if(p.route)check(sameRoute(route,p.route)&&sameRoute(route,s.route),'模型已变化或未授权，请刷新并确认。')
@@ -189,11 +216,11 @@ export class Notebook {
             && selected.every(id=>saved.answer.selected.includes(id)),'追问的来源或模型已变化，请重新提问。')
           previous=saved.answer
         }
-        return {...prepare(scope,question,s.pinned,db.visibleLinks(s,scope),route?18:12,!!route,previous,this.retrieval),route,previousQuestion:previous?.question}
+        return {...prepare(scope,question,s.pinned,db.visibleLinks(s,scope),this.retrieval.maxExcerpts??(route?32:20),!!route,previous,this.retrieval,s.settled),route,previousQuestion:previous?.question}
       })
       guard();active.throwIfAborted()
       if(route)check(sameRoute(route,this.route(p.sessionId)),'模型已变化，请重新授权。')
-      const result=await answer(question,selected,segments,active,route&&!trace.ambiguous?{reader:this.ctx.llm!,route}:undefined,previousQuestion,trace)
+      const result=await answer(question,selected,segments,active,route&&!trace.ambiguous?{reader:this.ctx.llm!,route}:undefined,previousQuestion,trace,this.retrieval.maxTokens)
       // Do not hold the archive lock across a model call. Recheck authorization and sources before publishing.
       return await db.run(active,async s=>{
         guard()
@@ -262,6 +289,16 @@ export class Notebook {
     return db.run<unknown>(signal,async s=>{
       guard()
       switch(method){
+        case 'settle':{
+          const saved=this.answers.get(p.sessionId)
+          check(saved && saved.ticket===p.ticket && saved.project===db.project && saved.expires>Date.now(),'请重新查看约定。')
+          check(typeof p.enabled==='boolean' && typeof p.dueId==='string' && saved.answer.claims.some(c=>c.due?.id===p.dueId),'请选择有效的约定。')
+          await db.selected(s,saved.answer.selected)
+          guard()
+          const view=await db.settle(s,p.dueId,p.enabled)
+          this.answers.delete(p.sessionId)
+          return view
+        }
         case 'share':{
           if(p.enabled===false)return db.share(s,null)
           const route=this.route(p.sessionId)
@@ -277,7 +314,7 @@ export class Notebook {
           const available=db.visibleLinks(s,scope).map(l=>l.id)
           const links=p.links??[]
           check(Array.isArray(links)&&links.every(id=>available.includes(id)),'授权关系已变化，请刷新。')
-          return db.share(s,{route,sources,links})
+          return db.share(s,{route,sources,links,reminders:p.reminders===true})
         }
         case 'relate':{
           const saved=this.answers.get(p.sessionId)

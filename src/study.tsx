@@ -56,7 +56,7 @@ function LinkEditor({answer,run,refresh,view}:Pick<Props,'run'|'refresh'|'view'>
     </div></details>
 }
 
-export function Claims({claims,open,view,selectTask}:{claims:Claim[];open:Open;view:View;selectTask?:(r:Reference)=>void}){
+export function Claims({claims,open,view,selectTask,settle}:{claims:Claim[];open:Open;view:View;selectTask?:(r:Reference)=>void;settle?:(id:string,enabled:boolean)=>void}){
   let number=0
   const cite=(r:Reference)=>{
     const n=++number
@@ -69,6 +69,9 @@ export function Claims({claims,open,view,selectTask}:{claims:Claim[];open:Open;v
     </button>
   }
   return <div className="ln-claims">{claims.map((c,i)=><section key={i}>
+    {c.due&&<div className="ln-row ln-due"><b className={c.due.closed?'':'ln-accent'}>{c.due.closed?'已处理':c.due.dueAt>Date.now()?'待到期':'待核对'}</b>
+      <span className="ln-fill">{new Date(c.due.dueAt).toLocaleDateString('zh-CN')}{c.due.timeKnown?' '+new Date(c.due.dueAt).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}):''}</span>
+      {settle&&<button onClick={()=>settle(c.due!.id,!c.due!.closed)}>{c.due.closed?'恢复提醒':'标为已处理'}</button>}</div>}
     {c.slot&&<b className={c.slot==='blocker'||c.slot==='candidate'?'ln-maybe':'ln-accent'}>{slotLabels[c.slot]}</b>}
     {c.kind!=='excerpt'&&!c.slot&&<p><b className={c.kind==='inference'||c.kind==='conflict'?'ln-maybe':'ln-accent'}>{claimLabels[c.kind]}</b>{c.text}</p>}
     {c.refs.map(cite)}
@@ -110,6 +113,7 @@ function AgentAccess({view,run,refresh,chosen,model,setModel}:Pick<Props,'view'|
   const grant=view.recall
   const links=view.links.filter(l=>[l.from,l.to].every(p=>chosen.some(s=>s.id===p.source)))
   const [include,setInclude]=useState(false)
+  const [reminders,setReminders]=useState(false)
   const route=model?.route
   const applied=grant && route?.provider===grant.route.provider && route.model===grant.route.model
   const current=grant?.sources.map(snapshot=>{
@@ -121,15 +125,17 @@ function AgentAccess({view,run,refresh,chosen,model,setModel}:Pick<Props,'view'|
       {grant&&<button onClick={()=>run('share',{enabled:false},v=>{setReview(false);refresh(v)})}><ShieldOff/>撤销读取</button>}
       <button disabled={!chosen.length} onClick={()=>run('model',{},m=>{setModel(m);setReview(true)})}><LockKeyhole/>{grant?'更新范围':'授权主代理'}</button>
     </div>
-    {grant&&<details><summary>{modelName(grant.route)} · 已授权来源</summary>{current?.map((s,i)=><small key={i}>{s}</small>)}</details>}
+    {grant&&<details><summary>{modelName(grant.route)} · 已授权来源{grant.reminders?' · 到期提示已开启':''}</summary>{current?.map((s,i)=><small key={i}>{s}</small>)}</details>}
     {review&&<div className="ln-confirm">
       {route?<><strong>{modelName(route)} · 本项目所有主会话</strong>
         {chosen.map(s=><small key={s.id}>{s.title} · {s.count} 条</small>)}
+        <label className="ln-row"><input type="checkbox" checked={reminders} onChange={e=>setReminders(e.target.checked)}/>在主会话提示当日到期的约定</label>
+        <small>开启后，有约定到期时会在新消息后提醒主代理查证。提示不含原文，读取仍限上述快照。</small>
         {!!links.length&&<><label className="ln-row"><input type="checkbox" checked={include} onChange={e=>setInclude(e.target.checked)}/>一并授权以下 {links.length} 条已确认关系</label>
           {links.map(l=><small key={l.id}>{pointLabel(view,l.from)} · {linkLabels[l.kind]} · {pointLabel(view,l.to)}</small>)}</>}
         <p>{grant?'本次选择将替换原授权。':''}仅开放上述快照，不含日后追加的内容。命中的原文将进入 DSH 聊天历史，可能由云端模型处理。切换模型或分享会话可能再次发送历史；撤销只阻止后续读取。</p></>:<p>当前会话未选择模型。</p>}
       <div className="ln-row"><button onClick={()=>setReview(false)}>取消</button><span className="ln-fill"/>
-        {route&&<button className="ln-main" onClick={()=>run('share',{enabled:true,route,selected:chosen.map(s=>s.id),versions:chosen.map(s=>s.version!),links:include?links.map(l=>l.id):[],confirm:'授权主代理'},v=>{setReview(false);setInclude(false);refresh(v)})}><Check/>确认只读授权</button>}
+        {route&&<button className="ln-main" onClick={()=>run('share',{enabled:true,route,reminders,selected:chosen.map(s=>s.id),versions:chosen.map(s=>s.version!),links:include?links.map(l=>l.id):[],confirm:'授权主代理'},v=>{setReview(false);setInclude(false);setReminders(false);refresh(v)})}><Check/>确认只读授权</button>}
       </div>
     </div>}
   </div>
@@ -144,8 +150,16 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
   const prompt=useRef<HTMLTextAreaElement>(null)
   const output=useRef<HTMLDivElement>(null)
   const sources=view.sources.filter(s=>s.title.toLowerCase().includes(filter.trim().toLowerCase()))
-  const chosen=view.sources.filter(s=>selected.includes(s.id))
+  const selectedSet=new Set(selected)
+  const chosen=view.sources.filter(s=>selectedSet.has(s.id))
   const ready=!!question.trim() && chosen.length>0 && chosen.length===selected.length
+  function appointments(){
+    setFollowing(false);setAnswer(undefined)
+    void run('ask',{query:'@appointments',selected},res=>{setExpanded(false);setAnswer(res)})
+  }
+  function settle(dueId:string,enabled:boolean){
+    void run('settle',{ticket:answer?.ticket,dueId,enabled},v=>{refresh(v);appointments()})
+  }
   useEffect(()=>{if(answer)output.current?.scrollIntoView({block:'nearest'})},[answer])
   useEffect(()=>{if(!answer)setFollowing(false)},[answer])
   function progress(ref?:Reference){
@@ -171,10 +185,10 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
       <button onClick={()=>setAdding(true)} title="添加文本或代码"><FilePlus2/>添加资料</button></div>
     {expanded&&!!view.sources.length&&<>
       <div className="ln-row ln-select"><input aria-label="筛选来源" placeholder="筛选来源…" value={filter} onChange={e=>setFilter(e.target.value)}/>
-        <button onClick={()=>choose(sources.slice(0,12).map(s=>s.id))} disabled={!sources.length}>{sources.length>12?'选前 12 份':'全选'}</button>
+        <button onClick={()=>choose(sources.map(s=>s.id))} disabled={!sources.length}>{filter.trim()?'全选匹配项':'全选'}</button>
         <button disabled={!selected.length} onClick={()=>choose([])}>清空</button></div>
       <div className="ln-pool">{sources.map(s=><div key={s.id} className="ln-row">
-        <label className="ln-row ln-fill"><input type="checkbox" checked={selected.includes(s.id)} disabled={selected.length>=12&&!selected.includes(s.id)}
+        <label className="ln-row ln-fill"><input type="checkbox" checked={selectedSet.has(s.id)}
           onChange={e=>choose(e.target.checked?[...selected,s.id]:selected.filter(id=>id!==s.id))}/>
           <span className="ln-clip" title={s.title}>{s.title}</span></label><small>{sourceKind(s)}</small>
           <button className="ln-icon" aria-label={`查看 ${s.title}`} title="查看来源" onClick={()=>open(s.id)}><ArrowUpRight/></button>
@@ -187,9 +201,10 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
       <div className="ln-compose">
         {following&&answer&&<div className="ln-row ln-follow"><small className="ln-fill ln-clip">追问：{answer.question}</small>
           <button className="ln-icon" aria-label="取消追问" title="取消追问" onClick={()=>{setQuestion(answer.question);setFollowing(false)}}><X/></button></div>}
-        <textarea ref={prompt} aria-label="向所选来源提问" placeholder={following?'继续追问…':'想从这些资料中确认什么？'} rows={3} maxLength={240} value={question}
+        <textarea ref={prompt} aria-label="向所选来源提问" placeholder={following?'继续追问…':'想从这些资料中确认什么？'} rows={3} value={question}
           onChange={e=>{setQuestion(e.target.value);if(!following)setAnswer(undefined)}}/>
         <div className="ln-row"><small>{chosen.length?`限定 ${chosen.length} 份来源`:'尚未勾选来源'}</small><span className="ln-fill"/>
+          {!following&&<button onClick={appointments} disabled={!chosen.length||chosen.length!==selected.length} title="查看所选会话中有日期的约定">查看约定</button>}
           {!following&&<button onClick={()=>progress()} disabled={!chosen.length||chosen.length!==selected.length} title="从勾选的本地快照查看进度，不调用模型">查看进度</button>}
           {!following&&<button onClick={()=>ask(false)} disabled={!ready} className={model?.authorized?'':'ln-main'}><Search/>查原文</button>}
           {model?.authorized&&<button disabled={!ready} className="ln-main" onClick={()=>ask(true)}><Sparkles/>提问</button>}
@@ -205,16 +220,16 @@ export function Study({view,run,open,pick,refresh,selected,choose,answer,setAnsw
         {model?.route&&<button className="ln-main" onClick={()=>run('authorize',{enabled:true,route:model.route!},m=>{setModel(m);setConfirm(false)})}><Check/>授权此模型</button>}</div>
       </div>}
       {answer&&<div ref={output} className="ln-answer" aria-live="polite">
-        <div className="ln-row"><strong>{answer.mode==='insufficient'?'未能确认':answer.trace?.resume?'任务进度':answer.mode==='local'?'相关原文':'依据所选来源'}</strong><span className="ln-fill"/>
+        <div className="ln-row"><strong>{answer.mode==='insufficient'?'未能确认':answer.trace?.appointments?'约定清单':answer.trace?.resume?'任务进度':answer.mode==='local'?'相关原文':'依据所选来源'}</strong><span className="ln-fill"/>
           {answer.mode==='model'&&!following&&<button onClick={()=>{setFollowing(true);setQuestion('');prompt.current?.focus()}}><MessageSquare/>追问</button>}
-          {answer.ticket&&<button onClick={()=>run('saveNote',{ticket:answer.ticket},v=>{refresh(v);notes()})}><BookMarked/>保存为笔记</button>}
+          {answer.ticket&&!answer.trace?.appointments&&<button onClick={()=>run('saveNote',{ticket:answer.ticket},v=>{refresh(v);notes()})}><BookMarked/>保存为笔记</button>}
         </div>
         {answer.previousQuestion&&<small>上一个问题：{answer.previousQuestion}</small>}
         {answer.reason&&<small>{answer.reason}</small>}
         {answer.trace?.notice&&<small className="ln-trace">{answer.trace.notice}</small>}
         {answer.trace&&<DecisionLinks {...{view,open,run,refresh}} links={answer.trace.links}/>}
-        <Claims claims={answer.claims} open={open} view={view} selectTask={progress}/>
-        {!view.linkFault&&<LinkEditor key={answer.ticket} {...{answer,view,run,refresh}}/>}
+        <Claims claims={answer.claims} open={open} view={view} selectTask={progress} settle={settle}/>
+        {!view.linkFault&&!answer.trace?.appointments&&<LinkEditor key={answer.ticket} {...{answer,view,run,refresh}}/>}
       </div>}
     </>}
   </div>
